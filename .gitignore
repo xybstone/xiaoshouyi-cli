@@ -11,3 +11,4 @@ skill/references/crm/crm-field-metadata-full.json
 skill/references/crm/crm-enums-and-relations.json
 skill/references/crm/crm-key-field-dictionary.json
 skill/references/crm/CRM字段字典与分析映射.md
+*.tgz
