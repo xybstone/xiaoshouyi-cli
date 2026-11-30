@@ -74,15 +74,22 @@ npm run build
 销售 MCP 工具：
 
 - `sales_order_detail`：按订单号查询订单、报价单和全部报价行，包含 BOM 配置参数；
-- `sales_hci_quote_details`：按国内业务事业部、订单金额非负、`isCube__c=true` 查询一体机订单及全部报价行；
+- `sales_hci_quote_details`：按事业部、订单金额非负、`isCube__c=true` 查询一体机订单及全部报价行；
 - `sales_monthly_summary`：按签约月份汇总一体机销售；
-- `sales_standard_pricebook`：查询销售易标准价格表（`priceBookId=3222340301701443`）的产品、规格型号、标准价、单位和状态；
+- `sales_standard_pricebook`：查询销售易标准价格表中的产品、规格型号、标准价、单位和状态；
 - `sales_order_bom`：按订单号查询报价单全部报价行及 `customItem26__c` / `customItem56__c` BOM 配置参数；
 - `sales_order_reconciliation`：按订单号核对 `order.amount`、订单父行 `orderProduct.priceTotal` 和报价行 `quoteLine.amountDomestic`，返回差异与异常标记；
 - `sales_crm_field_dictionary`：返回内置 CRM 关键字段字典、对象关系、枚举和分析口径；
 - `sales_crm_object_metadata`：按 API Key 返回 CRM 对象完整字段元数据。
 
-CRM 字段资料随项目 skill 保存在 `skill/references/crm/`。标准价格表不是订单销售额。正式销售额使用 `order.amount`；标准价用于硬件/软件价格结构分析，报价单明细用于实际报价和 BOM 分析。订单级金额以核对工具返回的差异和状态为准。
+CRM 字段资料属于各租户自己的组织配置，不在包里，需用本人账号生成：
+
+```bash
+xsy crm sync     # 输出到 ~/.xiaoshouyi/crm-metadata/
+xsy crm status   # 查看本地已有哪些
+```
+
+标准价格表不是订单销售额。正式销售额使用 `order.amount`；标准价用于硬件/软件价格结构分析，报价单明细用于实际报价和 BOM 分析。订单级金额以核对工具返回的差异和状态为准。
 
 ## 功能概览
 
