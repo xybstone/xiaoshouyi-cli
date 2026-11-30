@@ -6,7 +6,7 @@ type Tool = { name: string; description: string; inputSchema: { type: "object"; 
 interface QueryPage<T> { records: T[]; totalSize: number; count: number; }
 interface QueryMeta { totalSize: number; returned: number; truncated: boolean; }
 const tools: Tool[] = [
-  { name: "sales_order_detail", description: "查询订单、报价单和报价单全部明细。只读。按订单号查询。", inputSchema: { type: "object", properties: { orderNo: { type: "string", description: "订单号，例如 JJSH20260929-005" } }, required: ["orderNo"] } },
+  { name: "sales_order_detail", description: "查询订单、报价单和报价单全部明细。只读。按订单号查询。", inputSchema: { type: "object", properties: { orderNo: { type: "string", description: "订单号，例如 ORD-20260101-001" } }, required: ["orderNo"] } },
   { name: "sales_hci_quote_details", description: "查询国内业务事业部、订单金额非负的一体机订单及其全部报价明细。可按订单号过滤。", inputSchema: { type: "object", properties: { orderNo: { type: "string", description: "可选订单号" }, limit: { type: "number", description: "最多返回订单数，默认20，最大100" } } } },
   { name: "sales_monthly_summary", description: "按签约月份统计国内业务事业部、非负金额的一体机订单金额、订单数和产品数量。全量分页。", inputSchema: { type: "object", properties: { start: { type: "string", description: "开始日期 YYYY-MM-DD，默认2025-03-01" }, end: { type: "string", description: "结束日期 YYYY-MM-DD（含当天），默认2027-02-28" } } } },
   { name: "sales_standard_pricebook", description: "查询销售易标准价格表明细，返回产品、规格型号、标准价、单位和生效状态。可按产品 ID过滤。", inputSchema: { type: "object", properties: { productId: { type: "string", description: "可选产品 ID" }, limit: { type: "number", description: "返回条数，默认100，最大100" } } } },

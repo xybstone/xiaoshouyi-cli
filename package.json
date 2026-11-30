@@ -10,9 +10,10 @@
   },
   "files": [
     "dist/",
-    "skill/",
+    "skill/**/*.md",
     "scripts/with-neocrm-session.mjs",
-    "scripts/ticket-live-acceptance.mjs"
+    "scripts/ticket-live-acceptance.mjs",
+    "!skill/references/crm/CRM字段字典与分析映射.md"
   ],
   "scripts": {
     "build": "tsup",

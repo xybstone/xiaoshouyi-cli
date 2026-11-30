@@ -4,3 +4,10 @@ dist/
 *.log
 coverage/
 .commandcode/
+
+# CRM 字段元数据属于各租户自己的组织配置，不随仓库分发
+# 使用方用本人账号生成：xsy crm sync（默认输出到 ~/.xiaoshouyi/crm-metadata）
+skill/references/crm/crm-field-metadata-full.json
+skill/references/crm/crm-enums-and-relations.json
+skill/references/crm/crm-key-field-dictionary.json
+skill/references/crm/CRM字段字典与分析映射.md

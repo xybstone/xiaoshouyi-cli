@@ -34,7 +34,7 @@ XSY_ACCESS_TOKEN=your_access_token_here
 
 **如何获取安全令牌：**
 
-1. 登录 ZStack 销售易 CRM 网页端
+1. 登录你的销售易 CRM 后台
 2. 在左侧导航栏进入 **客户管理** → **安全令牌**
 3. 点击 **获取安全令牌** 按钮即可生成 token
 4. 将获取到的 token 填入 `.env` 文件中的 `XSY_ACCESS_TOKEN`
@@ -309,14 +309,14 @@ xsy opportunity get 商机ID
 
 ### 订单样例核验方法
 
-对于订单 `JJSH20260929-005`，应得到：
+对于订单 `<订单号>`（如 `ORD-20260101-001`），应得到：
 
 - 订单金额：`1,238,789`
-- 客户：北方魏家峁煤电有限责任公司
+- 客户：某能源集团下属电厂（示例，实际以查询结果为准）
 - `isCube__c = 1`
 - 合同描述包含“3台 Cube”和“超融合一体机扩容”
 - 销售区域：北区；管理省份：北京
-- 订单明细包含 `ZStack Cube超融合一体机` 和 `ZStack AI智算超融合一体机管理软件V1.0`
+- 订单明细包含超融合一体机与管理软件各一行
 
 该样例中合同描述的“3台 Cube”和订单明细拆分数量可能不一致。遇到此情况必须保留原始字段、列出明细，并标记为待业务确认，不能自行修正数量。
 
@@ -326,12 +326,21 @@ xsy opportunity get 商机ID
 
 ## CRM 字段学习资料与分析映射
 
-完整资料位于 `skill/references/crm/`：
+字段资料属于各租户自己的组织配置，不在仓库里，需用本人账号生成：
 
-- `crm-field-metadata-full.json`：9 个核心对象的完整 describe 元数据；
-- `crm-key-field-dictionary.json`：金额、价格、订单、产品、BOM、区域、成本、确收关键字段；
-- `crm-enums-and-relations.json`：枚举、关联对象和可选值；
-- `CRM字段字典与分析映射.md`：完整对象关系、字段语义和限制。
+```bash
+xsy crm sync          # 输出到 ~/.xiaoshouyi/crm-metadata/
+xsy crm status        # 查看本地已有哪些
+```
+
+换目录用 `--dir` 或 `XSY_CRM_KNOWLEDGE_DIR`。详见 `skill/references/crm/README.md`。
+
+生成后本地目录包含：
+
+- `crm-field-metadata-full.json`：9 个核心对象的完整 describe 元数据（`xsy crm sync` 生成）；
+- `crm-enums-and-relations.json`：枚举、关联对象和可选值（`xsy crm sync` 生成）；
+- `crm-key-field-dictionary.json`：金额、价格、订单、产品、BOM、区域、成本、确收关键字段（人工整理）；
+- `CRM字段字典与分析映射.md`：完整对象关系、字段语义和限制（人工整理）。
 
 核心关系：
 

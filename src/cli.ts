@@ -13,6 +13,7 @@ import { registerVisitCommands } from "./commands/visit.js";
 import { registerMetaCommands } from "./commands/meta.js";
 import { registerApprovalCommands } from "./commands/approval.js";
 import { registerTicketCommands } from "./commands/ticket.js";
+import { registerCrmCommands } from "./commands/crm.js";
 
 const program = new Command();
 
@@ -44,5 +45,6 @@ registerVisitCommands(program);
 registerMetaCommands(program);
 registerApprovalCommands(program);
 registerTicketCommands(program);
+registerCrmCommands(program);
 
 program.parse();
