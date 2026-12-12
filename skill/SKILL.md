@@ -119,7 +119,7 @@ xsy auth crm-cookie --clear
 | 对象元数据 | `xsy describe account` | 字段类型/必填 |
 | API Key 列表 | `xsy meta ls` | — |
 | 命令发现 | `xsy schema` | JSON格式 |
-| 审批待办列表 | `xsy approval list --status 0` | 0-待审批,1-已通过,2-已驳回 |
+| 审批待办列表 | `xsy approval list --status 0` | 已核验待审批视图，其他状态会报错 |
 | 审批详情 | `xsy approval get <id>` | — |
 | 批准审批 | `xsy approval approve <id> --comment "同意"` | — |
 | 驳回审批 | `xsy approval reject <id> --comment "理由"` | — |
@@ -267,7 +267,7 @@ xsy query "select id,quotationDetailEntityRelProduct,quantity,priceDomestic,amou
 
 示例配置：`CPU *2/480G SSD*2/SAS卡*1/双口千兆*1+双口万兆带模块*1/电源*2/导轨/三年维保`。解析时保留原文，按标签分为硬件组件、服务/维保、软件授权三类；没有独立组件价格时，只能按报价行金额归属，不能把整机金额无依据拆分到各组件。
 
-标准价格表对象为 `priceBook`，标准价格表 ID 为 `3222340301701443`；价格表明细对象为 `priceBookEntry`。标准价字段包括 `productPrice`、`bookPrice`、`fscProductModel`、`fscProductSpec`、`customItem23__c`。它们可提供“机头/配件/软件产品”的标准价参考，但不是订单实际销售额，也不能替代 BOM 配置参数。
+标准价格表对象为 `priceBook`，按当前租户的唯一名称解析或指定经核实的 `priceBookId`。价格表明细对象为 `priceBookEntry`。标准价字段包括 `productPrice`、`bookPrice`、`fscProductModel`、`fscProductSpec`、`customItem23__c`。它们提供机头、配件及软件产品的标准价参考。订单实际销售额和 BOM 配置需分别查询。
 
 报价行的 BOM 配置字段和标准价格表必须结合使用：`quoteLine.customItem26__c` / `customItem56__c` 解释整机包含的硬件、软件和服务；`priceBookEntry` 解释产品标准价。若整机报价行只有一个总价，没有独立组件报价行，禁止按标准价比例擅自拆分整机金额。
 
@@ -329,7 +329,7 @@ xsy opportunity get 商机ID
 字段资料属于各租户自己的组织配置，不在仓库里，需用本人账号生成：
 
 ```bash
-xsy crm sync          # 输出到 ~/.xiaoshouyi/crm-metadata/
+xsy crm sync          # 按身份隔离到 ~/.xiaoshouyi/crm-metadata/scopes/
 xsy crm status        # 查看本地已有哪些
 ```
 

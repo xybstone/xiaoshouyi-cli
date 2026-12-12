@@ -32,7 +32,11 @@ report 的 server 模式仅允许对明确 fieldJob 更新 `problemReason__c`、
 
 本次远程测试单的最终状态、阶段、真实验收与未验收范围见仓库 `docs/fieldjob-live-verification-2026-11-27.md`。实际结果为状态9已解决、阶段4工单关闭、无当前任务，不将它改写成标准状态11。
 
-写请求只发送一次。收到有效 ID 后回读 ID、标题与初始状态；断连或未知响应保留 outcome_unknown，不自动创建第二张。执行退出码：0=回读验证成功，1=明确拒绝或未落地，2=结果不确定，3=已有回执但回读未完成；非零结果写 stderr，包含只读回查命令。
+内置创建收到有效 ID 后按提交字段回读。`checkedFields`、`unverifiedFields`、`mismatches` 分别标识已核对、未能读取和不一致的字段。关键字段不完整时保留待验证状态。引用种类要与目标字段匹配，提交前重新检查引用及候选资格。附件字段缺失或为 null 时阻止关联。上传回执用于核对名称和大小，远端内容需另行下载核验。
+
+批量导入推荐在 `ticket prepare` 传 `--idempotency-key '来源系统:事件号'`，MCP 对应 `idempotencyKey`。同一环境、账号和共享账本下，同一事件复用原计划，内容冲突会被拒绝。不同账本间无法依靠本地互斥或幂等键实现原子写入。同一动作的多套契约按业务类型区分，不允许范围重叠。
+
+写请求只发送一次。`ticket operation <ID> --reconcile` 仅回查。保存了有效创建回执时按新 ID 进行恢复。确认进程在持久化发送意图前退出且无任何提交证据时，旧计划终止为 `not_applied`。发送结果无法确认时保留 `outcome_unknown`，不自动创建第二张。执行退出码 0 表示核验成功，1 表示明确拒绝或未落地，2 表示结果不确定，3 表示已有回执但回读未完成。MCP 端读取 `businessOutcome` 和 `nextAction`，遇 `reconcile_without_resubmitting` 只查原操作。
 
 ## 构建与读取
 

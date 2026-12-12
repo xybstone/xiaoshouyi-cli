@@ -10,7 +10,7 @@
 xsy crm sync
 ```
 
-默认输出到 `~/.xiaoshouyi/crm-metadata/`。换目录用 `--dir`，或设置环境变量：
+默认输出到 `~/.xiaoshouyi/crm-metadata/scopes/<账号摘要>/`。可用 `--dir` 或以下环境变量切换根目录。
 
 ```bash
 export XSY_CRM_KNOWLEDGE_DIR=/path/to/crm-metadata
@@ -21,6 +21,10 @@ export XSY_CRM_KNOWLEDGE_DIR=/path/to/crm-metadata
 ```bash
 xsy crm status
 ```
+
+核实旧版资料的租户和账号后，用 `xsy crm sync --migrate-legacy` 将未分账号的旧资料绑定到当前身份，或重新执行同步。普通同步和读取不会回退到未绑定的缓存。环境静态令牌或缺少稳定身份信息时按令牌隔离，轮换后重新同步。
+
+`current.json` 指向 `versions/<版本号>/` 下的两份生成文件。手工整理的字典和指南保存在当前账号目录。`xsy crm sync --force --only fieldJob` 只刷新所选对象。部分请求失败时保留此前的整版缓存。
 
 ## 生成的文件
 
