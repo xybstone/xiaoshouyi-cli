@@ -12,7 +12,7 @@ try {
     const address = server.address();
     const port = address && typeof address !== "string" ? address.port : options.port;
     const host = options.host.includes(":") ? `[${options.host}]` : options.host;
-    process.stderr.write(`MCP Streamable HTTP: http://${host}:${port}/mcp\n`);
+    process.stderr.write(`MCP Streamable HTTP: ${options.tls ? "https" : "http"}://${host}:${port}/mcp\n`);
   });
   const shutdown = () => { server.close(); server.closeAllConnections(); };
   process.once("SIGINT", shutdown); process.once("SIGTERM", shutdown);
