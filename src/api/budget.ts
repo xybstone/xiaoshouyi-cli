@@ -1,0 +1,280 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as delay } from "node:timers/promises";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import axios, { type AxiosAdapter, type InternalAxiosRequestConfig } from "axios";
+import { XsyError } from "./errors.js";
+
+interface Scope {
+  signal: AbortSignal;
+  bulk: boolean;
+  requests: number;
+  queueMs: number;
+  upstreamMs: number;
+  pages: number;
+  returnedRows: number;
+  rateLimited: number;
+  retries: number;
+}
+
+const context = new AsyncLocalStorage<Scope>();
+export function readSignal() {
+  return context.getStore()?.signal;
+}
+export function observeResponse(data: unknown) {
+  const scope = context.getStore();
+  const rows = (data as { result?: { records?: unknown } } | null)?.result?.records;
+  if (scope && Array.isArray(rows)) {
+    scope.pages++;
+    scope.returnedRows += rows.length;
+  }
+}
+
+export class BudgetError extends XsyError {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+export function integerSetting(key: string, fallback: number, maximum: number) {
+  const raw = process.env[key];
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || value < 1 || value > maximum)
+    throw new XsyError(`${key} 必须在 1 至 ${maximum} 之间`);
+  return value;
+}
+
+export function abortError(signal: AbortSignal) {
+  return signal.reason?.name === "TimeoutError"
+    ? new BudgetError("DEADLINE_EXCEEDED", "查询超过总时限，请缩小筛选范围")
+    : new BudgetError("CANCELLED", "调用已取消");
+}
+
+interface Waiter {
+  bulk: boolean;
+  resume: () => void;
+}
+const waiting: Waiter[] = [];
+let active = 0,
+  activeBulk = 0;
+function pump() {
+  const limit = integerSetting("XSY_MAX_CONCURRENCY", 8, 128);
+  while (active < limit) {
+    const next = waiting.findIndex((entry) => !entry.bulk || activeBulk < Math.max(1, limit - 2));
+    if (next === -1) break;
+    waiting.splice(next, 1)[0].resume();
+  }
+}
+
+function acquire(bulk: boolean, signal?: AbortSignal): Promise<() => void> {
+  if (waiting.length >= integerSetting("XSY_MAX_QUEUE", 128, 4096))
+    throw new BudgetError("QUEUE_FULL", "CRM 请求队列已满，请稍后再试");
+  if (signal?.aborted) throw abortError(signal);
+  integerSetting("XSY_MAX_CONCURRENCY", 8, 128);
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      const index = waiting.indexOf(entry);
+      if (index >= 0) waiting.splice(index, 1);
+      reject(abortError(signal!));
+    };
+    const entry = {
+      bulk,
+      resume: () => {
+        signal?.removeEventListener("abort", cancel);
+        active++;
+        if (bulk) activeBulk++;
+        resolve(() => {
+          active--;
+          if (bulk) activeBulk--;
+          pump();
+        });
+      },
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    waiting.push(entry);
+    pump();
+  });
+}
+
+type Aggregate = Omit<Scope, "signal" | "bulk"> & {
+  calls: number;
+  failures: number;
+  cancelled: number;
+  samples: number[];
+};
+function counters() {
+  return { requests: 0, queueMs: 0, upstreamMs: 0, pages: 0, returnedRows: 0, rateLimited: 0, retries: 0 };
+}
+const stats = new Map<string, Aggregate>();
+// Count observed operations only. Listing metrics never reads private ledger files.
+const unresolved = new Map<string, { state: string; since: number }>();
+let evictions = 0;
+function observeOperation(result: unknown) {
+  const { operationId, state } = (result ?? {}) as { operationId?: unknown; state?: unknown };
+  if (typeof operationId !== "string" || typeof state !== "string") return;
+  if (["outcome_unknown", "applied_pending_verification", "dispatching"].includes(state)) {
+    const previous = unresolved.get(operationId);
+    if (previous?.state !== state) unresolved.set(operationId, { state, since: Date.now() });
+    if (unresolved.size > 10000) {
+      unresolved.delete(unresolved.keys().next().value!);
+      evictions++;
+    }
+  } else if (["verified", "rejected", "not_applied"].includes(state)) unresolved.delete(operationId);
+}
+const loop = monitorEventLoopDelay({ resolution: 20 });
+export function enableMetrics() {
+  loop.enable();
+}
+export function requestMetrics() {
+  const tools = Object.fromEntries(
+    Array.from(stats, ([name, entry]) => {
+      const { samples, ...other } = entry;
+      const sorted = [...samples].sort((left, right) => left - right);
+      const percentile = (ratio: number) => sorted[Math.ceil(sorted.length * ratio) - 1] ?? 0;
+      return [name, { ...other, p50Ms: percentile(0.5), p95Ms: percentile(0.95) }];
+    }),
+  );
+  const { rss, heapUsed } = process.memoryUsage();
+  const pending = Object.fromEntries(
+    ["outcome_unknown", "applied_pending_verification", "dispatching"].map((state) => {
+      const group = [...unresolved.values()].filter((item) => item.state === state);
+      return [
+        state,
+        {
+          count: group.length,
+          oldestObservedMs: group.reduce((max, item) => Math.max(max, Date.now() - item.since), 0),
+        },
+      ];
+    }),
+  );
+  return {
+    active,
+    activeBulk,
+    queued: waiting.length,
+    rss,
+    heapUsed,
+    eventLoopP95Ms: loop.percentile(95) / 1e6,
+    tools,
+    observedOperations: { pending, evictions },
+  };
+}
+
+export async function withBudget<T>(
+  name: string,
+  signal: AbortSignal,
+  bulk: boolean,
+  run: () => Promise<T>,
+  actor?: string,
+) {
+  const scope: Scope = { ...counters(), signal, bulk };
+  const start = performance.now();
+  const entry = stats.get(name) ?? {
+    ...counters(),
+    calls: 0,
+    failures: 0,
+    cancelled: 0,
+    samples: [] as number[],
+  };
+  stats.set(name, entry);
+  entry.calls++;
+  let outcome = "ok";
+  try {
+    if (signal.aborted) throw abortError(signal);
+    const result = await context.run(scope, run);
+    if (name.startsWith("tickets_")) observeOperation(result);
+    const state = (result as { state?: unknown } | null)?.state;
+    if (
+      typeof state === "string" &&
+      ["verified", "rejected", "outcome_unknown", "applied_pending_verification", "not_applied"].includes(
+        state,
+      )
+    )
+      outcome = state;
+    return result;
+  } catch (error) {
+    entry.failures++;
+    outcome = "error";
+    if (signal.aborted) {
+      entry.cancelled++;
+      throw abortError(signal);
+    }
+    throw error;
+  } finally {
+    const elapsedMs = Math.round(performance.now() - start);
+    entry.samples.push(elapsedMs);
+    if (entry.samples.length > 256) entry.samples.shift();
+    for (const key of Object.keys(counters()) as (keyof ReturnType<typeof counters>)[])
+      entry[key] += scope[key];
+    if (actor && (actor !== "default" || process.env.XSY_MCP_AUDIT === "1"))
+      process.stderr.write(
+        JSON.stringify({
+          time: new Date().toISOString(),
+          actor,
+          tool: name,
+          outcome,
+          elapsedMs,
+          requests: scope.requests,
+        }) + "\n",
+      );
+  }
+}
+
+function retryDelay(status: number | undefined, retryAfter: unknown, attempt: number) {
+  if (![429, 502, 503, 504].includes(status ?? 0) || attempt >= 2) return;
+  if (retryAfter !== undefined && retryAfter !== null) {
+    const text = String(retryAfter);
+    const ms = /^\d+$/.test(text) ? Number(text) * 1000 : Date.parse(text) - Date.now();
+    if (ms > 5000) return;
+    if (Number.isFinite(ms)) return Math.max(0, ms);
+  }
+  return 200 * 2 ** attempt + Math.floor(Math.random() * 80);
+}
+
+export function budgetAdapter(adapter: AxiosAdapter, read: boolean): AxiosAdapter {
+  return async (config: InternalAxiosRequestConfig) => {
+    config.adapter = adapter;
+    const scope = context.getStore();
+    // A queued write can be withdrawn. Never pass the caller's cancellation
+    // signal to the transport once the submission has begun.
+    const signal = read && config.signal instanceof AbortSignal ? config.signal : scope?.signal;
+    const beforeDispatch = (reason: unknown): never => {
+      if (!read && signal?.aborted)
+        throw new BudgetError("CANCELLED_BEFORE_DISPATCH", "调用在发送前取消，未提交写入");
+      throw reason;
+    };
+    for (let attempt = 0; ; attempt++) {
+      const queued = performance.now();
+      const release = await acquire(!!scope?.bulk, signal).catch(beforeDispatch);
+      const start = performance.now();
+      let wait: number | undefined;
+      try {
+        if (signal?.aborted) beforeDispatch(abortError(signal));
+        if (
+          config.xsyExpiresAt !== undefined &&
+          (!Number.isFinite(config.xsyExpiresAt) || Date.now() >= config.xsyExpiresAt)
+        )
+          throw new BudgetError("PLAN_EXPIRED", "发送前计划或确认已过期，未发出请求");
+        if (scope) {
+          scope.queueMs += Math.round(start - queued);
+          scope.requests++;
+        }
+        const response = await adapter(config);
+        if (scope && response.status === 429) scope.rateLimited++;
+        wait = read ? retryDelay(response.status, response.headers?.["retry-after"], attempt) : undefined;
+        if (wait === undefined) return response;
+      } catch (error) {
+        if (!read || !axios.isAxiosError(error)) throw error;
+        if (scope && error.response?.status === 429) scope.rateLimited++;
+        wait = retryDelay(error.response?.status, error.response?.headers?.["retry-after"], attempt);
+        if (wait === undefined) throw error;
+      } finally {
+        if (scope) scope.upstreamMs += Math.round(performance.now() - start);
+        release();
+      }
+      if (scope) scope.retries++;
+      await delay(wait, undefined, { signal });
+    }
+  };
+}

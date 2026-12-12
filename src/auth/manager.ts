@@ -7,6 +7,7 @@ import type { AuthStorage } from "./storage.js";
 import { createAuthStorage } from "./storage.js";
 import { getNeoCrmProvider, type NeoCrmScope } from "./neocrm-provider.js";
 import { AuthError } from "../api/errors.js";
+import { tryFileLock, withFileLock } from "./lock.js";
 
 // OAuth2 token 响应体
 interface TokenResponse {
@@ -15,6 +16,24 @@ interface TokenResponse {
   expires_in: number; // seconds
   tenant_id?: string;
   api_base_url?: string;
+}
+
+function validateGrant(data: TokenResponse): void {
+  if (!data || typeof data.access_token !== "string" || !data.access_token.trim() ||
+      !Number.isSafeInteger(Number(data.expires_in) * 1000) || Number(data.expires_in) <= 0)
+    throw new AuthError("认证服务未返回有效的会话");
+  if (data.api_base_url) {
+    try {
+      const url = new URL(data.api_base_url);
+      if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+        throw new Error();
+    } catch { throw new AuthError("认证服务未返回有效的 API 地址"); }
+  }
+}
+
+function sameAccount(left: AuthState, right: AuthState): boolean {
+  return left.tenantId === right.tenantId && left.username === right.username &&
+    left.apiBaseUrl === right.apiBaseUrl && left.clientId === right.clientId;
 }
 
 /** 判断错误是否为认证相关（400/401），应 fallthrough；网络等错误应向上抛 */
@@ -33,11 +52,12 @@ function isAuthError(err: unknown): boolean {
 export class AuthManager {
   private storage: AuthStorage;
   private state: AuthState | null = null;
+  private refreshing?: Promise<void>;
 
   constructor(storage?: AuthStorage) {
     this.storage = storage ?? createAuthStorage();
     // Selecting an isolated provider must not even read another local account.
-    this.state = getNeoCrmProvider() ? null : this.storage.read();
+    this.state = getNeoCrmProvider() || process.env.XSY_ACCESS_TOKEN ? null : this.storage.read();
   }
 
   // 是否已登录且 token 未过期
@@ -68,13 +88,18 @@ export class AuthManager {
     try {
       await this.refresh();
       return this.state?.accessToken ?? null;
-    } catch {
-      return null;
+    } catch (error) {
+      if (error instanceof AuthError) throw error;
+      throw new AuthError("Token 续期失败，已保留本地凭据，请检查登录状态或网络");
     }
   }
 
   async login(config: AuthConfig): Promise<AuthState> {
     if (getNeoCrmProvider()) throw new AuthError("请在原 NeoCRM 隔离环境登录，或重启进程后选择本项目认证；不会复制登录凭据。");
+    return withFileLock(this.storage.lockDirectory, () => this.loginStored(config));
+  }
+
+  private async loginStored(config: AuthConfig): Promise<AuthState> {
     const params = new URLSearchParams();
     params.append("grant_type", "password");
     params.append("client_id", config.clientId);
@@ -87,16 +112,18 @@ export class AuthManager {
       {
         params,
         timeout: DEFAULT_TIMEOUT,
+        maxRedirects: 0,
       }
     );
 
     const data = response.data;
+    validateGrant(data);
     const state: AuthState = {
       accessToken: data.access_token,
       // NOTE: 销售易 Password Grant 通常不返回 refresh_token
       refreshToken: data.refresh_token,
       expiresAt: Date.now() + data.expires_in * 1000,
-      apiBaseUrl: data.api_base_url || "https://api.xiaoshouyi.com",
+      apiBaseUrl: data.api_base_url || API_BASE_URL,
       tenantId: data.tenant_id,
       clientId: config.clientId,
       clientSecret: config.clientSecret,
@@ -108,8 +135,8 @@ export class AuthManager {
       securityToken: config.securityToken,
     };
 
-    this.state = state;
     this.storage.write(state);
+    this.state = state;
     return state;
   }
 
@@ -121,6 +148,24 @@ export class AuthManager {
     }
     if (process.env.XSY_ACCESS_TOKEN)
       throw new AuthError("环境 Token 不能自动刷新；未使用其他本地账号凭据。");
+    if (this.refreshing) return this.refreshing;
+    const previous = this.state;
+    if (!previous) throw new AuthError();
+    if (previousToken && previousToken !== previous.accessToken && this.isAuthenticated()) return;
+    this.refreshing = withFileLock(this.storage.lockDirectory, async () => {
+      const stored = this.storage.read();
+      if (!stored || !sameAccount(previous, stored) || this.state !== previous)
+        throw new AuthError("本地登录账号已变化，请重新确认身份");
+      this.state = stored;
+      // Some grants extend the same bearer value. Check the expiry generation too.
+      if ((stored.accessToken !== previous.accessToken || stored.expiresAt > previous.expiresAt) && this.isAuthenticated()) return;
+      await this.refreshStored();
+    });
+    try { await this.refreshing; }
+    finally { this.refreshing = undefined; }
+  }
+
+  private async refreshStored(): Promise<void> {
     // 阶段 1：尝试 refresh_token grant
     if (this.state?.refreshToken) {
       try {
@@ -159,11 +204,20 @@ export class AuthManager {
 
     const response = await axios.get<TokenResponse>(
       `${AUTH_BASE_URL}/auc/oauth2/token`,
-      { params, timeout: DEFAULT_TIMEOUT }
+      { params, timeout: DEFAULT_TIMEOUT, maxRedirects: 0 }
     );
 
     const data = response.data;
-    this.state = {
+    validateGrant(data);
+    const current = this.storage.read();
+    if (!current || this.state !== s || !sameAccount(current, s) ||
+        current.accessToken !== s.accessToken || current.refreshToken !== s.refreshToken || current.expiresAt !== s.expiresAt ||
+        current.clientSecret !== s.clientSecret || current.password !== s.password ||
+        current.rawPassword !== s.rawPassword || current.securityToken !== s.securityToken ||
+        (s.tenantId && data.tenant_id && String(s.tenantId) !== String(data.tenant_id)) ||
+        (data.api_base_url && new URL(data.api_base_url).origin !== new URL(s.apiBaseUrl).origin))
+      throw new AuthError("刷新期间账号、环境或凭据发生变化，未覆盖本地登录");
+    const state = {
       accessToken: data.access_token,
       refreshToken: data.refresh_token || s.refreshToken,
       expiresAt: Date.now() + data.expires_in * 1000,
@@ -176,7 +230,8 @@ export class AuthManager {
       rawPassword: s.rawPassword,
       securityToken: s.securityToken,
     };
-    this.storage.write(this.state);
+    this.storage.write(state);
+    this.state = state;
   }
 
   getApiBaseUrl(): string {
@@ -259,6 +314,10 @@ export class AuthManager {
     return this.state?.username;
   }
 
+  getClientId(): string | undefined {
+    return this.state?.clientId;
+  }
+
   /** 获取原始密码（不含安全令牌，用于 CRM 登录） */
   getRawPassword(): string | undefined {
     if (getNeoCrmProvider()) return undefined;
@@ -267,8 +326,13 @@ export class AuthManager {
 
   logout(): void {
     if (getNeoCrmProvider()) throw new AuthError("请在原 NeoCRM 隔离环境登出；没有删除本项目或源项目凭据。");
-    this.state = null;
-    this.storage.delete();
+    const directory = this.storage.lockDirectory;
+    const release = directory && tryFileLock(directory);
+    if (directory && !release) throw new AuthError("登录资料正在更新，请稍后再登出");
+    try {
+      this.storage.delete();
+      this.state = null;
+    } finally { if (release) release(); }
   }
 
   // 强制重置（清除存储 + 重置内存状态）
