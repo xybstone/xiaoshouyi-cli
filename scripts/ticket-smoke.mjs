@@ -18,6 +18,7 @@ const env = {
   XSY_TICKET_WRITES: "",
   XSY_TICKET_APPROVAL_SECRET: "",
   XSY_TICKET_STATE_DIR: path.join(temporary, "operations"),
+  XSY_DATA_DIR: path.join(temporary, "data"),
 };
 function cli(args, expectedStatus = 0) {
   const result = spawnSync(process.execPath, ["dist/cli.js", ...args], {
@@ -32,6 +33,21 @@ function cli(args, expectedStatus = 0) {
   return result;
 }
 try {
+  const sqlite = process.getBuiltinModule?.("node:sqlite");
+  if (sqlite) {
+    const file = JSON.parse(cli(["data", "status"]).stdout).file;
+    assert(file.startsWith(env.XSY_DATA_DIR + path.sep));
+    mkdirSync(path.dirname(file), { recursive: true });
+    const db = new sqlite.DatabaseSync(file);
+    db.exec(`CREATE TABLE records(object TEXT, body TEXT);
+      CREATE TABLE snapshots(object TEXT, watermark INTEGER);
+      INSERT INTO snapshots VALUES('fieldJob',1234);
+      INSERT INTO records VALUES('fieldJob','{"entityType":1,"status":9,"customItem62__c":4}');`);
+    db.close();
+    const summary = JSON.parse(cli(["data", "ticket-summary"]).stdout);
+    assert.equal(summary.total, 1);
+    assert.equal(summary.business.unknown, 1);
+  }
   const help = cli(["ticket", "--help"]).stdout;
   for (const command of ["prepare", "workflow", "service-report-preflight", "attachment-download-upload"])
     assert(help.includes(command));

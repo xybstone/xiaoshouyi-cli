@@ -3,6 +3,9 @@ dist/
 .env
 *.log
 coverage/
+.venv/
+__pycache__/
+warehouse.sqlite*
 .commandcode/
 
 # CRM 字段元数据属于各租户自己的组织配置，不随仓库分发

@@ -14,23 +14,19 @@ import { registerMetaCommands } from "./commands/meta.js";
 import { registerApprovalCommands } from "./commands/approval.js";
 import { registerTicketCommands } from "./commands/ticket.js";
 import { registerCrmCommands } from "./commands/crm.js";
+import { registerDataCommands } from "./commands/data.js";
+import { installCliPolicy } from "./middleware/cli-policy.js";
+import { handleError } from "./commands/shared.js";
 
 const program = new Command();
 
 program
   .name("xsy")
   .description("销售易 CRM 命令行工具")
-  .version(pkg.version)
-  .option("--format <format>", "输出格式: json | table | raw", "json")
-  .option("--jq <expr>", "jq 表达式过滤 JSON 输出")
-  .option("--fields <fields>", "只输出指定字段，逗号分隔")
-  .option("-v, --verbose", "详细输出")
-  .option("--debug", "调试输出")
-  .option("-y, --yes", "跳过确认（危险操作必须）")
-  .option("--dry-run", "预览不执行")
-  .option("--timeout <seconds>", "HTTP 超时（秒）", "30");
+  .version(pkg.version);
 
 // ---- Phase 2: 认证 ----
+installCliPolicy(program);
 registerAuthCommands(program);
 
 // ---- Phase 4: 通用 CRUD ----
@@ -46,5 +42,6 @@ registerMetaCommands(program);
 registerApprovalCommands(program);
 registerTicketCommands(program);
 registerCrmCommands(program);
+registerDataCommands(program);
 
-program.parse();
+program.parseAsync().catch(handleError);
