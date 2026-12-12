@@ -83,7 +83,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
   tickets_timeline:
     "读取已核验来源的工单时间线；未核验来源明确标出，不用本地日志替代 CRM 历史。",
   tickets_prepare:
-    "准备工单动作的最终请求和私有计划，不写 CRM。未核验动作返回 blocked。指纹不代表用户授权。",
+    "准备工单动作的最终请求和私有计划，不写 CRM。idempotencyKey 用来源系统和事件号标识同一请求，重复调用复用原操作。未核验动作返回 blocked。指纹不代表用户授权。",
   tickets_operation_get:
     "读取本地工单操作状态；reconcile 仅回读验证，不重放写入。",
   tickets_attachment_download:
@@ -95,17 +95,16 @@ const descriptions: Record<keyof typeof schemas, string> = {
   tickets_operation_review:
     "由可信宿主确认后记录人工核对结论与证据；仅更新本地操作账本，applied仍需正常业务回读，不重发CRM写入。",
 };
+function ticketToolEnabled(name: string): name is keyof typeof schemas {
+  if (!Object.hasOwn(schemas, name)) return false;
+  if (name !== "tickets_execute" && name !== "tickets_operation_review") return true;
+  return (name !== "tickets_execute" || process.env.XSY_TICKET_WRITES === "1") &&
+    Buffer.byteLength(process.env.XSY_TICKET_APPROVAL_SECRET ?? "") >= 32;
+}
 export function ticketToolDefinitions() {
   const names = Object.keys(schemas) as Array<keyof typeof schemas>;
   return names
-    .filter(
-      (name) => {
-        const approvalConfigured = Buffer.byteLength(process.env.XSY_TICKET_APPROVAL_SECRET ?? "") >= 32;
-        return name === "tickets_execute"
-          ? process.env.XSY_TICKET_WRITES === "1" && approvalConfigured
-          : name === "tickets_operation_review" ? approvalConfigured : true;
-      },
-    )
+    .filter(ticketToolEnabled)
     .map((name) => {
       const readOnly = [
         "tickets_search",
@@ -175,7 +174,7 @@ export function verifyHostApproval(token: string, planId: string, fingerprint: s
   const approval = readHostApproval(token, planId, fingerprint);
   if (approval.purpose !== "execute" || approval.reviewFingerprint !== undefined)
     fail("CONFIRMATION_MISMATCH", "此宿主授权不能用于执行工单动作");
-  return { fingerprint, purpose: "execute" as const, source: "host" as const,
+  return { fingerprint, purpose: "execute" as const, source: "host" as const, expiresAt: approval.expiresAt,
     reference: `${approval.approvedBy}: ${approval.reference}` };
 }
 export function verifyHostReviewApproval(
@@ -185,14 +184,14 @@ export function verifyHostReviewApproval(
   const reviewFingerprint = operationReviewFingerprint(fingerprint, review);
   if (approval.purpose !== "operation_review" || approval.reviewFingerprint !== reviewFingerprint)
     fail("CONFIRMATION_MISMATCH", "人工核对授权用途或核对内容与签名不符");
-  return { fingerprint, purpose: "operation_review" as const, reviewFingerprint,
+  return { fingerprint, purpose: "operation_review" as const, reviewFingerprint, expiresAt: approval.expiresAt,
     source: "host" as const, reference: `${approval.approvedBy}: ${approval.reference}` };
 }
 export async function callTicketTool(
   name: string,
   raw: unknown,
 ): Promise<unknown> {
-  if (!ticketToolDefinitions().some((t) => t.name === name))
+  if (!ticketToolEnabled(name))
     fail("UNSUPPORTED", "该工单工具不存在或未启用");
   const service = createTicketService();
   switch (name) {

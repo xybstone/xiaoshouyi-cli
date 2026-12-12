@@ -17,6 +17,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { link, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -137,16 +138,21 @@ export class OperationStore {
   }
   private ensure(): void {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    if (!lstatSync(this.directory).isDirectory()) fail("INVALID_PLAN", "操作目录不能是符号链接或特殊文件");
     chmodSync(this.directory, 0o700);
+  }
+  find(id: string): TicketOperation | undefined {
+    return existsSync(this.location(id)) ? this.read(id) : undefined;
   }
   read(id: string): TicketOperation {
     const file = this.location(id);
     if (!existsSync(file))
       fail("OPERATION_NOT_FOUND", "未找到该工单计划或操作");
     try {
-      const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       let raw: string;
       try {
+        if (!fstatSync(fd).isFile()) fail("INVALID_PLAN", "操作记录不是普通文件");
         fchmodSync(fd, 0o600);
         raw = readFileSync(fd, "utf8");
       } finally {
@@ -171,6 +177,39 @@ export class OperationStore {
     } catch {
       fail("INVALID_PLAN", "无法安全读取操作记录");
     }
+  }
+  // Flush content before publication, then flush the directory entry before
+  // allowing the next state transition (especially the actual network send).
+  private async writeAtomic(file: string, content: string, replace: boolean, check?: () => void): Promise<boolean> {
+    this.ensure();
+    const tmp = path.join(this.directory, `.${randomUUID()}.tmp`);
+    const fd = await open(tmp, "wx", 0o600);
+    try {
+      try {
+        await fd.writeFile(content);
+        await fd.sync();
+      } finally { await fd.close(); }
+      check?.();
+      if (replace) await rename(tmp, file);
+      else {
+        try { await link(tmp, file); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+          throw error;
+        }
+      }
+      const dir = await open(this.directory, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try { await dir.sync(); } finally { await dir.close(); }
+      return true;
+    } finally {
+      if (!replace || existsSync(tmp)) await unlink(tmp);
+    }
+  }
+  async publish(operation: TicketOperation): Promise<boolean> {
+    return this.writeAtomic(this.location(operation.plan.planId), JSON.stringify(operation), false);
+  }
+  async persist(operation: TicketOperation): Promise<void> {
+    await this.writeAtomic(this.location(operation.plan.planId), JSON.stringify(operation), true);
   }
   create(operation: TicketOperation): void {
     this.ensure();
@@ -224,14 +263,32 @@ export class OperationStore {
       contractHash: plan.contractHash,
     };
   }
-  /** Save the first redacted JSON response before decoding any result IDs. */
-  writeResponseEvidence(id: string, raw: unknown): ResponseEvidence {
+  private responsePayload(id: string, raw: unknown) {
     const binding = this.responseBinding(id), sanitized = redactResponse(raw);
     const unsigned = { version: 1 as const, binding, capturedAt: new Date().toISOString(), ...sanitized };
     const evidence: ResponseEvidence = { ...unsigned, sha256: digest(unsigned) };
     const serialized = JSON.stringify(evidence);
     if (Buffer.byteLength(serialized) > MAX_RESPONSE_EVIDENCE_BYTES)
       fail("RESPONSE_EVIDENCE_LIMIT", "响应证据超过持久化大小上限");
+    return { evidence, serialized, binding };
+  }
+  async persistResponseEvidence(id: string, raw: unknown): Promise<ResponseEvidence> {
+    const { evidence, serialized, binding } = this.responsePayload(id, raw);
+    try {
+      const saved = await this.writeAtomic(this.location(id, "response.json"), serialized, false, () => {
+        if (!isDeepStrictEqual(binding, this.responseBinding(id)))
+          fail("RESPONSE_EVIDENCE_MISMATCH", "保存期间计划身份范围或内容已变化");
+      });
+      if (!saved) fail("RESPONSE_EVIDENCE_EXISTS", "该操作已有响应证据，不能覆盖或追加另一份结果");
+      return evidence;
+    } catch (error) {
+      if (error && typeof error === "object" && "name" in error && error.name === "TicketError") throw error;
+      return fail("RESPONSE_EVIDENCE_WRITE_FAILED", "无法安全持久化响应证据，不能重放写入");
+    }
+  }
+  /** Synchronous API kept for legacy callers. Runtime writers use persistResponseEvidence. */
+  writeResponseEvidence(id: string, raw: unknown): ResponseEvidence {
+    const { evidence, serialized, binding } = this.responsePayload(id, raw);
     const file = this.location(id, "response.json");
     const temporary = path.join(this.directory, `.${randomUUID()}.response.tmp`);
     let fd: number | undefined;
@@ -304,6 +361,9 @@ export class OperationStore {
       fail("INVALID_RESPONSE_EVIDENCE", "无法读取或验证响应证据");
     } finally { closeSync(fd); }
   }
+  hasExecutionLock(id: string): boolean {
+    return existsSync(this.location(id, "lock"));
+  }
   executionActive(id: string): boolean {
     const file = this.location(id, "lock");
     if (!existsSync(file)) return false;
@@ -326,46 +386,25 @@ export class OperationStore {
   lock(id: string, kind: "execute" | "reconcile" = "execute"): () => void {
     this.ensure();
     if (kind === "reconcile") return this.reconciliationLock(id);
-    const file = this.location(
-      id,
-      kind === "execute" ? "lock" : "reconcile-lock",
-    );
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const fd = openSync(file, "wx", 0o600);
-        try {
-          writeFileSync(fd, JSON.stringify({ pid: process.pid }));
-          fsyncSync(fd);
-        } finally {
-          closeSync(fd);
-        }
-        return () => {
-          unlinkSync(file);
-        };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        let pid: number;
-        try {
-          pid = JSON.parse(readFileSync(file, "utf8")).pid as number;
-        } catch {
-          fail("OPERATION_BUSY", "操作锁需人工检查，不能自动重放");
-        }
-        if (!Number.isInteger(pid) || pid <= 0)
-          fail("OPERATION_BUSY", "操作锁无效");
-        try {
-          process.kill(pid, 0);
-          fail("OPERATION_BUSY", "该计划正在执行");
-        } catch (check) {
-          if ((check as NodeJS.ErrnoException).code !== "ESRCH")
-            fail("OPERATION_BUSY", "该计划正在执行或无法确认执行进程");
-        }
-        fail(
-          "OPERATION_RECOVERY_REQUIRED",
-          "执行进程已退出；保留锁与操作记录，请先回查结果，不能自动重放",
-        );
-      }
-    }
-    fail("OPERATION_BUSY", "未取得执行锁");
+    const file = this.location(id, "lock");
+    // A crashed writer must not leave an empty, unreadable PID file. Claims
+    // coordinate live processes only. The durable write barrier is persist().
+    const tmp = path.join(this.directory, `.${randomUUID()}.lock.tmp`);
+    writeFileSync(tmp, JSON.stringify({ pid: process.pid }), { flag: "wx", mode: 0o600 });
+    try {
+      linkSync(tmp, file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (this.executionActive(id) || !this.hasExecutionLock(id))
+        fail("OPERATION_BUSY", "该计划正在执行或刚完成，请查询原操作");
+      fail("OPERATION_RECOVERY_REQUIRED", "执行进程已退出，保留锁与操作记录，请先回查结果，不能自动重放");
+    } finally { unlinkSync(tmp); }
+    return () => { unlinkSync(file); };
+  }
+  targetLock(contextKey: string, targetId: string): () => void {
+    this.ensure();
+    return this.claimLock(path.join(this.directory, `${digest({ contextKey, targetId })}.target-claims`),
+      "该工单已有执行中的操作，请等待完成后重新复查");
   }
   private reconciliationLock(id: string): () => void {
     // Reconciliation and review never send a CRM write. Their lock can recover
@@ -380,13 +419,16 @@ export class OperationStore {
       if (!Number.isInteger(pid) || pid <= 0 || this.pidActive(pid))
         fail("OPERATION_BUSY", "该操作正在回查");
     }
-    const directory = this.location(id, "reconcile-claims");
+    return this.claimLock(this.location(id, "reconcile-claims"), "该操作已有其他回查或人工核对");
+  }
+  private claimLock(directory: string, busy: string): () => void {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (!lstatSync(directory).isDirectory()) fail("OPERATION_BUSY", "声明目录不可用");
     chmodSync(directory, 0o700);
     const name = `${process.pid}-${randomUUID()}.json`;
     const own = path.join(directory, name);
     const fd = openSync(own, "wx", 0o600);
-    try { writeFileSync(fd, JSON.stringify({ pid: process.pid, ticket: 0 })); fsyncSync(fd); }
+    try { writeFileSync(fd, JSON.stringify({ pid: process.pid, ticket: 0 })); }
     finally { closeSync(fd); }
     const release = () => { if (existsSync(own)) unlinkSync(own); };
     try {
@@ -414,14 +456,14 @@ export class OperationStore {
       const ticket = maximum + 1;
       const tmp = path.join(directory, `.${randomUUID()}.tmp`);
       const update = openSync(tmp, "wx", 0o600);
-      try { writeFileSync(update, JSON.stringify({ pid: process.pid, ticket })); fsyncSync(update); }
+      try { writeFileSync(update, JSON.stringify({ pid: process.pid, ticket })); }
       finally { closeSync(update); }
       try { renameSync(tmp, own); }
       finally { if (existsSync(tmp)) unlinkSync(tmp); }
       if (claims().some((claim) => claim.name !== name &&
           (claim.ticket === 0 || claim.ticket < ticket ||
             (claim.ticket === ticket && claim.name < name))))
-        fail("OPERATION_BUSY", "该操作已有其他回查或人工核对");
+        fail("OPERATION_BUSY", busy);
       return release;
     } catch (error) {
       release();

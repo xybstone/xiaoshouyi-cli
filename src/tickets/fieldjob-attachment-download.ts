@@ -1,4 +1,4 @@
-import { mkdirSync, lstatSync, writeFileSync } from "node:fs";
+import { mkdir, lstat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { canonical, digest } from "./contracts.js";
@@ -88,10 +88,10 @@ export async function downloadFieldJobAttachmentFromUpload(options: {
   const outputFile = path.resolve(options.destination ??
     path.join(options.store.directory, "attachments", `${randomUUID()}.bin`));
   const directory = path.dirname(outputFile);
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const stat = lstatSync(directory);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const stat = await lstat(directory);
   if (!stat.isDirectory() || stat.isSymbolicLink()) fail("INVALID_CONFIG", "附件输出目录必须为真实目录");
-  writeFileSync(outputFile, bytes, { flag: "wx", mode: 0o600 });
+  await writeFile(outputFile, bytes, { flag: "wx", mode: 0o600 });
   return {
     path: outputFile, bytes: bytes.length, sha256: file.sha256, verified: true, contentVerified: true,
     associationVerified: verifyAssociation,

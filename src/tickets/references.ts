@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { buildListQuery, escapeSql } from "../utils/index.js";
+import type { ContractRegistry } from "./contracts.js";
+import { mapTicketReads } from "./read-scope.js";
 import {
   at,
   fail,
@@ -10,6 +12,8 @@ import {
   type RecordData,
   type RequestSpec,
   type TicketBackend,
+  type TicketPlan,
+  type TicketAction,
 } from "./types.js";
 
 const valuePath = z.string().regex(/^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$/);
@@ -118,6 +122,69 @@ export const referenceInputSchema = z.object({
   message: "引用必须明确提供一个 ID 或名称",
 });
 export type ReferenceInput = z.input<typeof referenceInputSchema>;
+export interface ReferenceBinding {
+  field: string;
+  reference: ReferenceInput;
+  id: string;
+  contractHash: string;
+}
+
+// Only the parent fieldJob business type is described by the entityType resolver.
+// The activity and timesheet business types must come from their own contracts.
+const assignment = { responsibleTE__c: "responsible", responsibleId: "responsible", engineerId: "responsible" } as const;
+const referenceFields: Partial<Record<TicketAction, Record<string, ReferenceInput["kind"]>>> = {
+  create: {
+    fieldJobAccountId: "customer", fieldJobAssetId: "asset", fieldJobPoolGroup: "pool",
+    dimDepart: "department", entityType: "entityType", responsibleTE__c: "responsible",
+  },
+  assign: assignment,
+  reassign: assignment,
+  submit: { assigneeId: "responsible" },
+  advance: { assigneeId: "responsible" },
+  workflow_preprocess: { assigneeId: "responsible" },
+  activity_record: { dimDepart: "department" },
+};
+export function assertReferenceKind(action: TicketAction, field: string, kind: ReferenceInput["kind"]) {
+  if (referenceFields[action]?.[field] !== kind)
+    fail("VALIDATION_FAILED", `动作 ${action} 的字段 ${field} 不接受 ${kind} 引用`);
+}
+
+function relationId(value: unknown): string | undefined {
+  const id = value && typeof value === "object" ? at(value, "id") : value;
+  if (typeof id === "number" && Number.isSafeInteger(id)) return String(id);
+  return typeof id === "string" ? id : undefined;
+}
+
+export function validateBindingContext(
+  bindings: ReferenceBinding[] | undefined, input: RecordData, record: RecordData | null,
+) {
+  for (const { field, id, reference } of bindings ?? []) {
+    if (relationId(input[field]) !== id)
+      fail("VALIDATION_FAILED", `引用与最终字段不一致: ${field}`);
+    for (const [key, actual] of [["poolId", "fieldJobPoolGroup"], ["departmentId", "dimDepart"]] as const) {
+      if (reference[key] === undefined) continue;
+      const value = Object.hasOwn(input, actual) ? input[actual] : record?.[actual];
+      if (relationId(value) !== reference[key])
+        fail("VALIDATION_FAILED", `引用 ${field} 的 ${key} 与提交字段或父工单不符，或缺少可核验字段`);
+    }
+  }
+}
+
+export async function recheckBindings(
+  backend: TicketBackend, registry: ContractRegistry, plan: TicketPlan, record: RecordData | null,
+) {
+  if (!plan.referenceBindings?.length) return;
+  validateBindingContext(plan.referenceBindings, plan.input, record);
+  const resolver = new TicketReferences(backend, registry.config.references, registry.config.scope);
+  for (const { field, reference, id, contractHash } of plan.referenceBindings) {
+    assertReferenceKind(plan.action, field, reference.kind);
+    if (contractHash !== registry.referenceHash(reference.kind))
+      fail("PLAN_STALE", `引用契约已变更: ${field}`);
+    const fresh = await resolver.resolve(reference);
+    if (fresh.status !== "resolved" || fresh.id !== id)
+      fail("PLAN_STALE", `引用不再唯一匹配原目标或资格已变更: ${field}`);
+  }
+}
 export const prepareWithReferencesSchema = prepareSchema.extend({
   references: z.array(z.object({
     field: fieldSchema,
@@ -199,7 +266,7 @@ export class TicketReferences {
         q.apiKey, [...new Set([q.idField, q.nameField])],
         { where: clauses.join(" and "), order: `${q.idField} asc`, size: input.limit, offset: 0 },
       ));
-      if (!Number.isSafeInteger(page.totalSize) || page.totalSize < 0 ||
+      if (!Number.isSafeInteger(page.totalSize) || page.totalSize < 0 || page.count !== page.records.length ||
         page.records.length > input.limit || page.records.length > page.totalSize)
         fail("INVALID_RESPONSE", "引用查询返回数量与限制或总数不符");
       const value = (r: RecordData, key: string) => Object.hasOwn(r, key) ? r[key] : at(r, key);
@@ -240,8 +307,7 @@ export class TicketReferences {
         return { ...base, status: "blocked", code: "REFERENCE_CANDIDATES_INCOMPLETE",
           reason: "同名候选尚未全部返回，不能只在本页判断池内唯一处理人；请缩小范围或指定ID",
           candidates, totalCount, truncated: true };
-      const eligible: typeof candidates = [];
-      for (const candidate of candidates) {
+      const eligible = await mapTicketReads(candidates, async (candidate) => {
         const conditions = [
           `${membership.candidateField} = '${escapeSql(candidate.id)}'`,
           `${membership.poolField} = '${escapeSql(input.poolId!)}'`,
@@ -253,7 +319,7 @@ export class TicketReferences {
         const page = await this.backend.query(buildListQuery(membership.apiKey, [...new Set(fields)], {
           where: conditions.join(" and "), order: "id asc", offset: 0, size: 2,
         }));
-        if (!Number.isSafeInteger(page.totalSize) || page.totalSize < 0 || page.records.length > 2 ||
+        if (!Number.isSafeInteger(page.totalSize) || page.totalSize < 0 || page.records.length > 2 || page.count !== page.records.length ||
           page.records.length > page.totalSize || (page.totalSize > 0 && page.records.length === 0))
           fail("INVALID_RESPONSE", "池成员查询返回计数不可靠");
         const ref = (value: unknown) => {
@@ -266,10 +332,10 @@ export class TicketReferences {
           ref(r[membership.poolField]) !== input.poolId ||
           (input.departmentId && membership.departmentField && ref(r[membership.departmentField]) !== input.departmentId)))
           fail("INVALID_RESPONSE", "池成员读取未遵守候选、池或部门约束");
-        if (page.records.length) eligible.push(candidate);
-      }
-      candidates = eligible;
-      totalCount = eligible.length;
+        return page.records.length > 0;
+      });
+      candidates = candidates.filter((_, index) => eligible[index]);
+      totalCount = candidates.length;
       if (!totalCount)
         return { ...base, status: "blocked", code: "POOL_MEMBERSHIP_UNVERIFIED",
           reason: "未读到候选与指定池或部门的可见关联，无法确认成员资格，不自动分派", candidates, totalCount, truncated: false };

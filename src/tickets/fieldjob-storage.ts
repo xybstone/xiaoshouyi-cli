@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { abortError, readSignal } from "../api/budget.js";
 import { fail, object, TicketError, type FileBinding } from "./types.js";
 
 // Observed upload receipt + unauthenticated GET verified against the original
@@ -34,9 +35,14 @@ export async function downloadFieldJobStorage(
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
     fail("INVALID_CONFIG", "匿名存储下载超时必须为1至60000毫秒");
   const controller = new AbortController();
+  const signal = readSignal();
+  if (signal?.aborted) throw abortError(signal);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: () => void;
   const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => { controller.abort(); reject(new Error("deadline")); }, timeoutMs);
+    cancel = () => { controller.abort(); reject(new Error("download interrupted")); };
+    signal?.addEventListener("abort", cancel, { once: true });
+    timer = setTimeout(cancel, timeoutMs);
   });
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
@@ -63,9 +69,11 @@ export async function downloadFieldJobStorage(
       fail("DOWNLOAD_FAILED", "匿名存储内容的大小或SHA-256与原始文件不一致，未保存文件");
     return Buffer.concat(chunks, size);
   } catch (error) {
+    if (signal?.aborted) throw abortError(signal);
     if (error instanceof TicketError) throw error;
     return fail("DOWNLOAD_FAILED", "匿名存储下载失败或超时，未保存文件");
   } finally {
+    signal?.removeEventListener("abort", cancel!);
     if (timer !== undefined) clearTimeout(timer);
     controller.abort();
     // Cancellation must not extend a failed or timed-out operation indefinitely.

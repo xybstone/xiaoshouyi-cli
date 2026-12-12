@@ -105,7 +105,10 @@ async function run(
         {
           format:
             o.format === "table" || o.format === "raw" ? o.format : "json",
-          fields: fields(o.fields),
+          // TicketService projects the actual rows. Re-projecting the envelope
+          // drops context, page completeness and operation status metadata.
+          fields: o.format === "table" && (command.name() === "search" ||
+            (command.name() === "get" && !o.includeContext)) ? fields(o.fields) : undefined,
         },
       ),
     );
@@ -248,6 +251,7 @@ export function registerTicketCommands(parent: Command): void {
     .option("--id <id>", "目标工单")
     .option("--data <json>", "已核验动作输入", "{}")
     .option("--references <json>", "明确字段及引用选择的绑定数组；多候选阻止准备")
+    .option("--idempotency-key <key>", "同一账号下的唯一业务事件号，例如 来源系统:事件号。相同请求复用原操作")
     .option("--file <path>", "上传文件，仅绑定哈希")
     .option("--ttl <seconds>", "计划有效期，30至3600秒", "300")
     .action(async (action: string, _local, command: Command) =>
@@ -258,6 +262,7 @@ export function registerTicketCommands(parent: Command): void {
         return ticketService(command).prepare({
           action,
           id: o.id,
+          idempotencyKey: o.idempotencyKey,
           input: data,
           references: arrayJson(o.references),
           ttlSeconds: Number(o.ttl),

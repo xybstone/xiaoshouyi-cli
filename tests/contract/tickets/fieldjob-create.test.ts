@@ -46,10 +46,11 @@ function metadata() {
 }
 function setup() {
   const registry = new ContractRegistry({ version: 1, actions: [FIELDJOB_CREATE] });
-  const backend = new CrmTicketBackend(registry);
   const dir = mkdtempSync(path.join(os.tmpdir(), "xsy-rest-create-"));
   directories.push(dir);
-  return { registry, backend, actions: new TicketActions(backend, registry, new OperationStore(dir)) };
+  const store = new OperationStore(dir);
+  const backend = new CrmTicketBackend(registry, 30000, store);
+  return { registry, backend, store, actions: new TicketActions(backend, registry, store) };
 }
 async function prepare(actions: TicketActions) {
   const prepared = await actions.prepare({ action: "create", input });
@@ -103,6 +104,8 @@ describe("fieldJob direct REST creation", () => {
     const result = await actions.execute(plan.planId, confirmation(plan));
     expect(result.state).toBe("verified");
     expect(result.submission?.id).toBe("99");
+    expect(result.verification?.checkedFields?.sort()).toEqual(["id", ...Object.keys(input)].sort());
+    expect(result.verification?.mismatches).toEqual([]);
     const config = send.mock.calls[0][0];
     expect(config.url).toBe("/rest/data/v2.0/xobjects/fieldJob");
     expect(config.baseURL).toBe("https://api.example.test");
@@ -113,12 +116,60 @@ describe("fieldJob direct REST creation", () => {
     expect((await actions.execute(plan.planId, confirmation(plan))).state).toBe("verified");
     expect(send).toHaveBeenCalledTimes(1);
   });
+  it("recovers a durable creation receipt after a crash, validating all fields before marking it verified", async () => {
+    const { actions, registry, store } = setup();
+    const send = vi.fn(async (config) => ({ config, status: 200, statusText: "OK", headers: {}, data: { code: "200", data: { id: 99 } } }));
+    getApiClient().defaults.adapter = send;
+    const plan = await prepare(actions);
+    const save = store.persist.bind(store);
+    vi.spyOn(store, "persist").mockImplementation(async (operation) => {
+      if (operation.submission) throw new Error("synthetic persistence interruption");
+      return save(operation);
+    });
+    await expect(actions.execute(plan.planId, confirmation(plan))).rejects.toThrow("synthetic persistence interruption");
+    expect(store.read(plan.planId).state).toBe("dispatching");
+    const restarted = new OperationStore(store.directory);
+    const reader = new TicketActions(new CrmTicketBackend(registry, 30000, restarted), registry, restarted);
+    mocks.query.mockResolvedValueOnce({ code: 200, result: { records: [{ ...input, id: "99", entityType: 44, fieldJobAccountId: "45",
+      fieldJobPoolGroup: { id: 46 }, dimDepart: 47, responsibleTE__c: undefined }], totalSize: 1 } });
+    const recovered = await reader.reconcile(plan.planId);
+    expect(recovered.state).toBe("applied_pending_verification");
+    expect(recovered.submission?.id).toBe("99");
+    expect(recovered.verification?.unverifiedFields).toEqual(["responsibleTE__c"]);
+    expect(recovered.verification?.mismatches?.sort()).toEqual(["dimDepart", "entityType", "fieldJobAccountId", "fieldJobPoolGroup"]);
+    mocks.query.mockResolvedValueOnce({ code: 200, result: { records: [{ ...input, id: "99", entityType: 2, dimDepart: { id: 4 },
+      fieldJobPoolGroup: { id: "3" }, priority: { value: "8" }, status: "1" }], totalSize: 1 } });
+    expect((await reader.reconcile(plan.planId)).state).toBe("verified");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it("marks unobservable creation fields unknown when the combined readback is forbidden", async () => {
+    const { actions } = setup();
+    getApiClient().defaults.adapter = async (config) => ({ config, status: 200, statusText: "OK", headers: {}, data: { code: 200, data: { id: 99 } } });
+    const plan = await prepare(actions);
+    mocks.query.mockResolvedValueOnce({ code: 403 });
+    const result = await actions.execute(plan.planId, confirmation(plan));
+    expect(result.state).toBe("applied_pending_verification");
+    expect(result.verification?.checkedFields).toEqual(["id", "name", "status"]);
+    expect(result.verification?.unverifiedFields).toContain("fieldJobPoolGroup");
+    expect(result.verification?.mismatches).toEqual([]);
+  });
+  it.each([[500, 200, 99], [200, 500, 99], [200, 200, "0"], [200, 200, Number.MAX_SAFE_INTEGER + 1]])(
+    "does not infer a successful write from invalid receipt HTTP %s, code %s, ID %s", async (status, code, id) => {
+      const { actions } = setup();
+      const send = vi.fn(async (config) => ({ config, status, statusText: "synthetic", headers: {}, data: { code, data: { id } } }));
+      getApiClient().defaults.adapter = send;
+      const plan = await prepare(actions);
+      expect((await actions.execute(plan.planId, confirmation(plan))).state).toBe("outcome_unknown");
+      expect((await actions.reconcile(plan.planId)).state).toBe("outcome_unknown");
+      expect(send).toHaveBeenCalledTimes(1);
+    });
   it("keeps a lost write response uncertain and never replays it", async () => {
     const { actions } = setup(); const send = vi.fn(async () => { throw new Error("synthetic timeout"); });
     getApiClient().defaults.adapter = send;
     const plan = await prepare(actions);
     expect((await actions.execute(plan.planId, confirmation(plan))).state).toBe("outcome_unknown");
     expect((await actions.execute(plan.planId, confirmation(plan))).state).toBe("outcome_unknown");
+    expect((await actions.reconcile(plan.planId)).state).toBe("outcome_unknown");
     expect(send).toHaveBeenCalledTimes(1);
   });
   it("ignores field/option order changes while preserving the same write constraints", async () => {

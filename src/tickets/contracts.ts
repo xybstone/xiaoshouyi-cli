@@ -14,6 +14,8 @@ import {
   at,
   parseInput,
   type ActionContract,
+  type TicketPlan,
+  type TicketBackend,
   type RecordData,
   type Evidence,
   type ProbeSpec,
@@ -266,7 +268,7 @@ const contractSchema = z
     version: z.string().min(1),
     evidence: evidenceSchema.optional(),
     authorization: z.enum(["probe", "server"]).optional(),
-    entityTypes: z.array(z.string()).optional(),
+    entityTypes: z.array(idSchema).min(1).optional(),
     fields: z.record(fieldSchema, inputField).default({}),
     fieldMode: z.enum(["create", "update", "action"]).default("action"),
     required: z.array(fieldSchema).default([]),
@@ -392,10 +394,15 @@ export class ContractRegistry {
           this.config.identity.crm.request.host !== "crm"))
     )
       fail("INVALID_CONTRACT", "API/Cookie 身份核验必须读取各自所属域");
-    const seen = new Set<string>();
+    const seen = new Map<string, Set<string>>();
     for (const c of this.config.actions) {
-      if (seen.has(c.action)) fail("INVALID_CONTRACT", "动作重复登记");
-      seen.add(c.action);
+      const registered = seen.get(c.action) ?? new Set<string>();
+      for (const type of c.entityTypes ?? ["*"]) {
+        if (registered.has("*") || registered.has(type) || (type === "*" && registered.size))
+          fail("INVALID_CONTRACT", `动作 ${c.action} 存在重复或重叠的业务类型`);
+        registered.add(type);
+      }
+      seen.set(c.action, registered);
       if (c.action === "create" && c.recordPreconditions !== undefined)
         fail("INVALID_CONTRACT", "创建动作没有已有记录，不能声明记录状态条件");
       // Ordinary creation is authorized by the object API itself. There is no
@@ -539,22 +546,49 @@ export class ContractRegistry {
     )
       fail("INVALID_CONTRACT", "下载协议缺少证据/范围或不是读取协议");
   }
-  get(action: string): ActionContract {
+  private unmatched(action: string): ActionContract {
     if (!(ACTIONS as readonly string[]).includes(action))
       fail("UNSUPPORTED", "未知工单动作");
-    return (
-      this.config.actions.find((c) => c.action === action) ?? {
-        action: action as ActionContract["action"],
-        verification: "unverified",
-        version: "unverified",
-        fields: {},
-        fieldMode: "action",
-        required: [],
-        defaults: {},
-        preconditionFields: [],
-        effects: [],
-      }
-    );
+    return {
+      action: action as ActionContract["action"],
+      verification: "unverified",
+      version: "unverified",
+      fields: {},
+      fieldMode: "action",
+      required: [],
+      defaults: {},
+      preconditionFields: [],
+      effects: [],
+    };
+  }
+  get(action: string, entityType?: unknown): ActionContract {
+    const candidates = this.config.actions.filter((c) => c.action === action);
+    if (!candidates.length) return this.unmatched(action);
+    if (candidates.length === 1 && (!candidates[0].entityTypes || entityType === undefined))
+      return candidates[0];
+    if (typeof entityType === "number" && !Number.isSafeInteger(entityType))
+      fail("INVALID_RESPONSE", "工单业务类型 ID 数值不安全");
+    const id = typeof entityType === "number" ? String(entityType) : entityType;
+    if (typeof id !== "string") return this.unmatched(action);
+    return candidates.find((c) => c.entityTypes?.includes(id)) ?? this.unmatched(action);
+  }
+  async resolve(action: string, id: string | undefined, input: RecordData, backend: TicketBackend): Promise<ActionContract> {
+    const choices = this.config.actions.filter((c) => c.action === action);
+    if (choices.length < 2) return this.get(action);
+    if (action === "create") return this.get(action, input.entityType);
+    if (!id) fail("VALIDATION_FAILED", "该动作需要明确工单 ID");
+    // Child objects can have an entityType of their own. Always route on the parent.
+    const record = await backend.get(id, ["id", "entityType"]);
+    if (record.id !== id && !(typeof record.id === "number" && Number.isSafeInteger(record.id) && String(record.id) === id))
+      fail("INVALID_RESPONSE", "业务类型对应工单与请求目标不符");
+    return this.get(action, record.entityType);
+  }
+  getForPlan(plan: Pick<TicketPlan, "action" | "contractHash">): ActionContract {
+    return this.config.actions.find((c) => c.action === plan.action && digest(c) === plan.contractHash)
+      ?? this.unmatched(plan.action);
+  }
+  referenceHash(kind: string) {
+    return digest({ scope: this.config.scope, reference: this.config.references.find((c) => c.kind === kind) });
   }
   static load(file = process.env.XSY_TICKET_CONTRACTS): ContractRegistry {
     if (!file) return new ContractRegistry({ version: 1, actions: [FIELDJOB_CREATE] });

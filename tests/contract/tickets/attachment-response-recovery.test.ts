@@ -51,7 +51,7 @@ function fixture(options: { uploadCode?: number | string; uploadHttp?: number; l
   const registry = new ContractRegistry({ version: 1, scope, actions: [uploadContract, linkContract] }, { allowSynthetic: options.legacyLink === true });
   const store = new OperationStore(path.join(directory, "operations"));
   const backend = new CrmTicketBackend(registry, 30000, store), actions = new TicketActions(backend, registry, store);
-  const state = { parentValue: null as unknown, posts: 0, patches: 0, requests: [] as string[] };
+  const state = { parentValue: [] as unknown, posts: 0, patches: 0, requests: [] as string[] };
   const descriptor = { fileName: "synthetic.txt", fileLength: bytes.length, url: "https://api.example.test/file/download/9", fileId: "9" };
   const body = { code: options.uploadCode ?? 200, result: [descriptor] };
   mocks.describe.mockResolvedValue({ code: 200, data: {
@@ -141,6 +141,16 @@ describe("附件上传回执在解析前持久化并只读恢复", () => {
 });
 
 describe("附件关联确认回执与父字段回读必须分别成立", () => {
+  it("预览和正式提交都要求可读的附件列表，读取证据丢失不会覆盖旧附件", async () => {
+    const s = fixture(), upload = await uploaded(s);
+    s.state.parentValue = null;
+    await expect(prepare(s, "attachment_link", upload.planId)).rejects.toMatchObject({ code: "UNVERIFIED" });
+    s.state.parentValue = [];
+    const link = await prepare(s, "attachment_link", upload.planId);
+    s.state.parentValue = undefined;
+    await expect(s.actions.execute(link.planId, confirm(link))).rejects.toMatchObject({ code: "UNVERIFIED" });
+    expect(s.state.patches).toBe(0);
+  });
   it.each([["number", 200], ["string", "200"]] as const)("关联%s型200成功码不误判unknown，仍回读父字段", async (_kind, code) => {
     const s = fixture({ linkCode: code }), upload = await uploaded(s), link = await prepare(s, "attachment_link", upload.planId);
     const result = await s.actions.execute(link.planId, confirm(link));

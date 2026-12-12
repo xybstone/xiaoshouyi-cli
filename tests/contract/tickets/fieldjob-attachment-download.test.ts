@@ -83,7 +83,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("Unmocked network is forbidden in attachment tests"); }));
   for (const key of ["XSY_NEOCRM_PROJECT", "XSY_ACCESS_TOKEN", "XSY_API_BASE_URL"]) vi.stubEnv(key, "");
   resetApiClient(); mocks.username = "synthetic-user"; mocks.refresh.mockReset();
-  parent = { id: "1", entityType: "2", status: 3, customItem62__c: 3, customItem69__c: null };
+  parent = { id: "1", entityType: "2", status: 3, customItem62__c: 3, customItem69__c: [] };
   mocks.describe.mockResolvedValue({ code: 200, data: { apiKey: "fieldJob", updateable: true, disabled: true, fields: [
     ...["id", "entityType", "status", "customItem62__c"].map(apiKey => ({ apiKey, type: "text", enabled: true, updateable: false })),
     { apiKey: "customItem69__c", type: "doc", enabled: true, updateable: true },
