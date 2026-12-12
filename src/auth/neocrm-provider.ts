@@ -115,6 +115,7 @@ export class NeoCrmSessionProvider {
   private pinned?: string;
   private clientId?: string;
   private verifiedAt = 0;
+  private lastSessionAt = -Infinity;
   constructor(
     private readonly createContext: () => Promise<NeoCrmContext>,
     private readonly now: () => number = Date.now,
@@ -176,15 +177,18 @@ export class NeoCrmSessionProvider {
   }
 
   async session(): Promise<Session> {
-    return this.readSession("foreground");
+    const session = await this.readSession("foreground");
+    this.lastSessionAt = this.now();
+    return session;
   }
 
-  // Only a recently used local CLI reader takes this path. Never renew a
-  // dormant/expired grant on a timer or extend the validity of an old check.
-  async preverify(): Promise<void> {
+  // Only foreground session() advances the activity window. Background checks
+  // must not keep their own timer alive or renew an expired grant.
+  async preverify(maxIdleMs = Infinity): Promise<void> {
     const cached = this.generation;
     if (!cached || !this.current || this.pending || this.refreshing) return;
     const now = this.now();
+    if (now < this.lastSessionAt || now - this.lastSessionAt >= maxIdleMs) return;
     if (now - this.verifiedAt >= this.verifyTtlMs - 10_000) await this.readSession("identity");
     else if (now - cached.readAt >= 25_000) await this.readSession("credentials");
   }

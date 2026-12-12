@@ -7,6 +7,7 @@ try {
 import pkg from "../package.json" with { type: "json" };
 import { createInterface } from "node:readline";
 import { object } from "./tickets/types.js";
+import { startMcpWarmup } from "./mcp-warmup.js";
 import { availableTools, invokeTool } from "./mcp-runtime.js";
 import { once } from "node:events";
 
@@ -19,6 +20,7 @@ function error(id: unknown, code: number, message: string): void {
 
 async function main(): Promise<void> {
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  lines.once("close", startMcpWarmup());
   const pending = new Map<unknown, { controller: AbortController; task: Promise<void> }>();
   for await (const line of lines) {
     if (process.stdout.writableNeedDrain) await once(process.stdout, "drain");

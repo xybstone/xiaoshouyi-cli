@@ -1,4 +1,5 @@
 try { process.loadEnvFile(); } catch { /* optional .env */ }
+import { startMcpWarmup } from "./mcp-warmup.js";
 import { createMcpHttpServer, mcpHttpOptions } from "./mcp-http.js";
 
 try {
@@ -9,6 +10,7 @@ try {
     process.stderr.write(`MCP HTTP启动失败（${code}）\n`); process.exitCode = 1;
   });
   server.listen(options.port, options.host, () => {
+    server.once("close", startMcpWarmup(!!options.clients));
     const address = server.address();
     const port = address && typeof address !== "string" ? address.port : options.port;
     const host = options.host.includes(":") ? `[${options.host}]` : options.host;

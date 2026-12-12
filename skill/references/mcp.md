@@ -111,6 +111,10 @@ xsy-mcp-http
 
 已有工单 ID 时可用 [tickets_batch_get](tickets/README.md#批量读取) 一次读取至多 100 张工单。独立客户端需在 `tools` 授权列表里加入该工具。
 
+使用 `XSY_NEOCRM_PROJECT` 时，可为常驻 HTTP 或 stdio 服务设置 `XSY_MCP_PREWARM=1`。默认关闭。启用后，服务在后台核验 NeoCRM 身份。单一默认调用方还会预取 `fieldJob` 字段定义。配置独立客户端或关闭字段缓存时仅预热身份。初始化和工具发现无需等待预热，过早到达的第一次查询仍可能等待认证完成。
+
+最近两分钟内有成功使用 NeoCRM 会话的请求时，服务会在原有的 30 秒凭据复查及 60 秒在线身份核验期限前提前检查。后台检查不会自行延长活跃窗口。长时间空闲后的首次查询可能需要重新核验。预热失败可通过已授权的 `/ready` 或实际查询排查。`/metrics` 的 `authMs` 与 `upstreamMs` 只统计调用期间的耗时，后台预热另计。
+
 常驻 HTTP 和 stdio 服务在 `tickets_search`、`tickets_get`、`tickets_batch_get`、`tickets_timeline` 和 `tickets_workflow` 之间复用 `fieldJob` 字段定义。默认 30 秒，按调用方、环境、租户、账号和凭据隔离，最多保留 32 个调用方。`XSY_TICKET_METADATA_TTL_MS` 可设为 0 关闭，最大 300000 毫秒。`tickets_capabilities` 传 `{"refresh":true}` 会清除当前调用方的条目。业务记录、工作流权限、写入准备和执行、操作回查均不使用跨请求缓存。
 
 `tickets_execute` 需要 `XSY_TICKET_WRITES=1` 和至少 32 字节的 `XSY_TICKET_APPROVAL_SECRET`。`tickets_operation_review` 需要相同的密钥和独立的人工核对授权。可信宿主还需实现用户确认和签名流程，详见[宿主确认协议](tickets/README.md#mcp宿主确认)。

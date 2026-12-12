@@ -109,6 +109,23 @@ describe("NeoCRM 会话的短时复用", () => {
     expect(s.provider.scope()).toBeUndefined();
   });
 
+  it("后台认证不会自行延长 MCP 活跃时限，空闲后的首次请求必须复核", async () => {
+    const s = fixture();
+    s.publish({ expiresAt: 600_000 });
+    await s.provider.session();
+    for (let i = 0; i < 4; i++) {
+      s.advance(50_000);
+      await s.provider.preverify(120_000);
+    }
+    expect(s.request).toHaveBeenCalledTimes(3);
+    expect(s.getConnection).toHaveBeenCalledTimes(3);
+    await s.provider.session();
+    expect(s.request).toHaveBeenCalledTimes(4);
+    s.advance(50_000);
+    await s.provider.preverify(120_000);
+    expect(s.request).toHaveBeenCalledTimes(5);
+  });
+
   it("定时预核验不续期已过期的授权，不在失败后继续提供上次身份", async () => {
     const s = fixture();
     await s.provider.session();
