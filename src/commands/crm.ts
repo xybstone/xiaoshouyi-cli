@@ -1,175 +1,181 @@
-// crm 命令 — CRM 字段资料的本地生成
-//
-// 字段元数据（对象 describe 结果、枚举与关联）属于各租户自己的组织配置，
-// 不随仓库分发。使用方用自己的账号导出到本机缓存目录：
-//   xsy crm sync
-// 之后 sales_crm_field_dictionary / sales_crm_object_metadata 等能力从这里读取。
-
-import { Command } from "commander";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { Command } from "commander";
+import { z } from "zod";
 import { withAuth } from "../middleware/auth-check.js";
 import { describeObject } from "../services/object.service.js";
 import { API_KEY_MAP } from "../config.js";
-import { crmKnowledgeDir, CRM_KNOWLEDGE_FILES } from "../crm-knowledge.js";
+import { accountScopeHash } from "../auth/scope.js";
+import { withFileLock } from "../auth/lock.js";
+import {
+  crmKnowledgeDir, CRM_KNOWLEDGE_FILES as names, crmApiKey, describeSchema,
+  knowledgeLocation, parseMetadata, readIfExists, type MetadataEntry,
+} from "../crm-knowledge.js";
 import { handleError } from "./shared.js";
 
-/** 需要完整字段元数据的对象（订单/报价/产品/客户/商机链路） */
-const METADATA_OBJECTS = [
-  "order",
-  "orderProduct",
-  "quote",
-  "quoteLine",
-  "product",
-  "priceBook",
-  "priceBookEntry",
-  "account",
-  "opportunity",
-] as const;
+const defaultObjects = ["order", "orderProduct", "quote", "quoteLine", "product", "priceBook", "priceBookEntry", "account", "opportunity"];
+type SyncOpts = { dir?: string; force?: boolean; only?: string; migrateLegacy?: boolean };
+type Location = Awaited<ReturnType<typeof knowledgeLocation>>;
 
-interface SyncOpts {
-  dir?: string;
-  force?: boolean;
-  only?: string;
+function extractEnums({ apiKey, response }: MetadataEntry) {
+  const fields = response.fields.flatMap(field => {
+    const choices = field.selectitem ?? field.options;
+    const options = Array.isArray(choices) ? choices.map(option => ({
+      label: option.label, value: option.value, apiKey: option.apiKey,
+      dependentValue: option.dependentValue ?? [], isActive: option.isActive ?? option.active ?? true,
+    })) : [];
+    const referTo = field.referTo ?? field.referToObjectApiKey;
+    if (!options.length && !referTo) return [];
+    return [{ apiKey: field.apiKey ?? field.propertyname, label: field.label, type: field.type, referTo, options }];
+  });
+  return { apiKey, label: API_KEY_MAP[apiKey]?.label ?? apiKey, fields };
 }
 
-function labelOf(apiKey: string): string {
-  return API_KEY_MAP[apiKey]?.label ?? apiKey;
+async function writeNew(file: string, text: string) {
+  const handle = await fs.open(file, "wx", 0o600);
+  try { await handle.writeFile(text); await handle.sync(); }
+  finally { await handle.close(); }
 }
 
-/** 从 describe 响应里抽出枚举与关联字段
- *  → {apiKey, label, fields:[{apiKey, label, type, options, referTo?}]}
- *  枚举值在 selectitem，关联对象在 referTo；两者都保留，缺一个也照样收录 */
-function extractEnums(apiKey: string, response: unknown): unknown {
-  const fields = (response as { fields?: Array<Record<string, unknown>> })?.fields;
-  if (!Array.isArray(fields)) return { apiKey, label: labelOf(apiKey), fields: [] };
-
-  const picked = fields
-    .map(f => {
-      const selectItems = Array.isArray(f.selectitem) ? (f.selectitem as Array<Record<string, unknown>>) : [];
-      const options = selectItems.map(o => ({
-        label: o.label,
-        value: o.value,
-        apiKey: o.apiKey,
-        dependentValue: o.dependentValue ?? [],
-        isActive: o.isActive ?? true,
-      }));
-      return {
-        apiKey: f.apiKey,
-        label: f.label,
-        type: f.type,
-        ...(f.referTo ? { referTo: f.referTo } : {}),
-        options,
-      };
-    })
-    .filter(f => f.options.length > 0 || "referTo" in f);
-
-  return { apiKey, label: labelOf(apiKey), fields: picked };
+async function syncDirectory(directory: string) {
+  if (process.platform === "win32") return;
+  const handle = await fs.open(directory, "r");
+  try { await handle.sync(); } finally { await handle.close(); }
 }
 
-async function pathExists(p: string): Promise<boolean> {
+async function publish(location: Location, entries: MetadataEntry[]) {
+  const version = randomUUID();
+  const versions = path.join(location.directory, "versions");
+  const destination = path.join(versions, version);
+  const pointer = path.join(location.directory, `.${version}.tmp`);
+  const manifest = { scope: location.account, version, publishedAt: new Date().toISOString(), objects: entries.map(entry => entry.apiKey) };
+  await fs.mkdir(destination, { recursive: true, mode: 0o700 });
   try {
-    await fs.access(p);
-    return true;
-  } catch {
-    return false;
+    await writeNew(path.join(destination, names.metadata), JSON.stringify(entries));
+    await writeNew(path.join(destination, names.relations), JSON.stringify(entries.map(extractEnums)));
+    await syncDirectory(destination);
+    await syncDirectory(versions);
+    if (await accountScopeHash() !== location.account) throw new Error("同步期间账号发生变化，未发布缓存");
+    await writeNew(pointer, JSON.stringify(manifest));
+    await fs.rename(pointer, location.pointer);
+  } catch (error) {
+    await fs.rm(pointer, { force: true });
+    await fs.rm(destination, { recursive: true, force: true });
+    throw error;
   }
+  await syncDirectory(location.directory);
+  for (const entry of await fs.readdir(versions)) {
+    if (entry !== version && entry !== location.snapshot?.version && z.uuid().safeParse(entry).success)
+      await fs.rm(path.join(versions, entry), { recursive: true, force: true }).catch(() => undefined);
+  }
+  return version;
+}
+
+async function migrate(location: Location): Promise<MetadataEntry[]> {
+  if (location.snapshot) throw new Error("当前账号已有缓存，不能用旧版资料覆盖");
+  return withFileLock(path.join(location.root, ".migration-lock"), async () => {
+    const binding = path.join(location.root, ".legacy-scope");
+    const owner = await readIfExists(binding);
+    if (owner !== undefined && owner !== location.account) throw new Error("旧版资料已绑定其他账号");
+    const raw = await readIfExists(path.join(location.root, names.metadata));
+    if (!raw) throw new Error("未找到可迁移的旧版元数据");
+    const metadata = parseMetadata(raw);
+    if (!metadata.length) throw new Error("旧版元数据为空");
+    const manualFiles = new Map<string, string>();
+    for (const name of [names.dictionary, names.guide]) {
+      const source = await readIfExists(path.join(location.root, name));
+      const target = path.join(location.directory, name);
+      if (source !== undefined && await readIfExists(target) === undefined) {
+        if (name === names.dictionary) JSON.parse(source);
+        manualFiles.set(target, source);
+      }
+    }
+    if (await accountScopeHash() !== location.account) throw new Error("迁移期间账号发生变化，未导入旧资料");
+    if (!owner) await writeNew(binding, location.account);
+    for (const [target, source] of manualFiles) await writeNew(target, source);
+    return metadata;
+  });
+}
+
+async function sync(opts: SyncOpts, preview: boolean) {
+  if (opts.migrateLegacy && (opts.only !== undefined || opts.force)) throw new Error("迁移旧资料不能同时使用 --force 或 --only");
+  const targets = opts.only === undefined ? defaultObjects : [...new Set(opts.only.split(",").map(key => key.trim()))];
+  if (targets.some(key => !crmApiKey.safeParse(key).success)) throw new Error("--only 含无效的对象名称");
+  const root = opts.dir ? path.resolve(opts.dir) : crmKnowledgeDir();
+  const account = await accountScopeHash();
+  const dir = path.join(root, "scopes", account);
+  if (preview) return { status: "preview", dir, targets: opts.migrateLegacy ? [] : targets, migrateLegacy: !!opts.migrateLegacy, failed: [] };
+  return withFileLock(path.join(dir, ".sync-lock"), async () => {
+    const location = await knowledgeLocation(root, account);
+    const { snapshot, versionDir } = location;
+    const raw = versionDir && await readIfExists(path.join(versionDir, names.metadata));
+    let entries: MetadataEntry[] = [];
+    if (opts.migrateLegacy) entries = await migrate(location);
+    else if (raw) {
+      try { entries = parseMetadata(raw, snapshot?.objects); }
+      catch { /* Rebuild from the validated manifest below. A failed describe keeps the old pointer. */ }
+    }
+    const next = new Map(entries.map(entry => [entry.apiKey, entry]));
+    const requested = opts.migrateLegacy ? [] : [...new Set([...targets, ...(snapshot?.objects ?? []).filter(key => !next.has(key))])];
+    const done: string[] = opts.migrateLegacy ? [...next.keys()] : [];
+    const skipped: string[] = [];
+    const failed: { apiKey: string; error: string }[] = [];
+    for (const apiKey of requested) {
+      if (next.has(apiKey) && (!opts.force || !targets.includes(apiKey))) { skipped.push(apiKey); continue; }
+      try {
+        const response = await describeObject(apiKey) as {code: unknown; data?: unknown; result?: unknown};
+        if (response.code !== 200 && response.code !== "200") throw new Error(`CRM 未返回成功响应 (${String(response.code)})`);
+        const payload = describeSchema.safeParse(Object.hasOwn(response, "data") ? response.data : response.result);
+        if (!payload.success || payload.data.apiKey !== apiKey) throw new Error("字段元数据结构或对象名不匹配");
+        next.set(apiKey, { apiKey, response: payload.data });
+        done.push(apiKey);
+      } catch (error) {
+        failed.push({ apiKey, error: error instanceof Error ? error.message : "读取元数据失败" });
+      }
+    }
+    if (failed.length) return { status: "failed", dir, version: snapshot?.version, exported: [], skipped, failed };
+    const metadata = [...next.values()];
+    const relations = versionDir && await readIfExists(path.join(versionDir, names.relations));
+    const repaired = !!snapshot && (!entries.length || !relations || (!done.length && relations !== JSON.stringify(metadata.map(extractEnums))));
+    const version = done.length || repaired ? await publish(location, metadata) : snapshot?.version;
+    return { status: "ok", dir, version, exported: done, skipped, failed, repaired };
+  });
 }
 
 export function registerCrmCommands(parent: Command): void {
-  const crm = parent.command("crm").description("CRM 字段资料（本地生成，不入仓库）");
-
-  // ---- xsy crm sync ----
-  crm
-    .command("sync")
-    .description("从当前登录账号导出 CRM 字段元数据到本地缓存目录")
-    .option("--dir <path>", "输出目录（默认 ~/.xiaoshouyi/crm-metadata）")
-    .option("--only <apiKeys>", "只导出指定对象，逗号分隔")
-    .option("--force", "覆盖已存在的文件（默认跳过已生成的对象）")
-    .action(
-      withAuth(async (opts: SyncOpts) => {
-        try {
-          const dir = opts.dir ? path.resolve(opts.dir) : crmKnowledgeDir();
-          await fs.mkdir(dir, { recursive: true });
-
-          const targets = opts.only
-            ? opts.only.split(",").map(s => s.trim()).filter(Boolean)
-            : [...METADATA_OBJECTS];
-
-          const metadataFile = path.join(dir, CRM_KNOWLEDGE_FILES.metadata);
-          const relationsFile = path.join(dir, CRM_KNOWLEDGE_FILES.relations);
-
-          // 先完整导出到内存，全部成功才落盘，避免半套文件覆盖掉完整的一套
-          const nextMetadata: Array<{ apiKey: string; response: unknown }> =
-            !opts.force && (await pathExists(metadataFile))
-              ? (JSON.parse(await fs.readFile(metadataFile, "utf8")) as Array<{ apiKey: string; response: unknown }>)
-              : [];
-          const nextRelations: Array<{ apiKey: string }> =
-            !opts.force && (await pathExists(relationsFile))
-              ? (JSON.parse(await fs.readFile(relationsFile, "utf8")) as Array<{ apiKey: string }>)
-              : [];
-
-          const done: string[] = [];
-          const skipped: string[] = [];
-          const failed: Array<{ apiKey: string; error: string }> = [];
-
-          // 串行导出：CRM describe 有频率限制，不并发打
-          for (const apiKey of targets) {
-            if (!opts.force && (nextMetadata.some(m => m.apiKey === apiKey) || nextRelations.some(r => r.apiKey === apiKey))) {
-              skipped.push(apiKey);
-              continue;
-            }
-            try {
-              const resp = await describeObject(apiKey);
-              const payload = (resp as { data?: unknown }).data ?? resp;
-              nextMetadata.splice(0, nextMetadata.length, ...nextMetadata.filter(m => m.apiKey !== apiKey), { apiKey, response: payload });
-              nextRelations.splice(0, nextRelations.length, ...nextRelations.filter(r => r.apiKey !== apiKey), extractEnums(apiKey, payload) as { apiKey: string });
-              done.push(apiKey);
-            } catch (err) {
-              failed.push({ apiKey, error: err instanceof Error ? err.message : String(err) });
-            }
-          }
-
-          if (done.length > 0) {
-            await fs.writeFile(metadataFile, JSON.stringify(nextMetadata, null, 2), "utf8");
-            await fs.writeFile(relationsFile, JSON.stringify(nextRelations, null, 2), "utf8");
-          }
-
-          console.log(JSON.stringify({
-            status: failed.length ? "partial" : "ok",
-            dir,
-            exported: done,
-            skipped,
-            failed,
-            note: "字段字典（crm-key-field-dictionary.json）与分析映射为人工整理内容，不在 sync 范围内；缺失时相关 MCP 工具会以可用部分返回。",
-            next: "MCP 侧可用 sales_crm_object_metadata / sales_crm_field_dictionary 读取；换目录请设 XSY_CRM_KNOWLEDGE_DIR。",
-          }, null, 2));
-
-          if (failed.length) process.exitCode = 1;
-        } catch (err) {
-          handleError(err);
-        }
-      })
-    );
-
-  // ---- xsy crm status ----
-  crm
-    .command("status")
-    .description("查看本地字段资料状态")
-    .option("--dir <path>", "检查的目录")
-    .action(async (opts: { dir?: string }) => {
-      const dir = opts.dir ? path.resolve(opts.dir) : crmKnowledgeDir();
-      const files = await Promise.all(
-        Object.entries(CRM_KNOWLEDGE_FILES).map(async ([key, name]) => {
-          const full = path.join(dir, name);
-          try {
-            const st = await fs.stat(full);
-            return { key, file: name, exists: true, size: st.size, updatedAt: st.mtime.toISOString() };
-          } catch {
-            return { key, file: name, exists: false };
-          }
-        })
-      );
-      console.log(JSON.stringify({ dir, files }, null, 2));
+  const crm = parent.command("crm").description("按账号管理 CRM 字段资料");
+  crm.command("sync")
+    .description("同步当前登录账号的字段元数据，整批成功后更新版本")
+    .option("--dir <path>", "缓存根目录（默认 ~/.xiaoshouyi/crm-metadata）")
+    .option("--only <apiKeys>", "指定对象，逗号分隔")
+    .option("--force", "刷新选定对象，保留其他对象")
+    .option("--migrate-legacy", "确认旧根目录资料属于当前账号并导入，不查询对象")
+    .action(withAuth(async (opts: SyncOpts, command: Command) => {
+      try {
+        const result = await sync(opts, command.optsWithGlobals().dryRun === true);
+        console.log(JSON.stringify(result, null, 2));
+        if (result.failed.length) process.exitCode = 1;
+      } catch (error) { handleError(error); }
+    }));
+  crm.command("status")
+    .description("查看当前账号的本地字段资料与版本")
+    .option("--dir <path>", "检查的缓存根目录")
+    .action(async (opts: SyncOpts) => {
+      try {
+        const root = opts.dir ? path.resolve(opts.dir) : crmKnowledgeDir();
+        const { directory, snapshot, versionDir } = await knowledgeLocation(root);
+        const files = await Promise.all(Object.entries(names).map(async ([key, name]) => {
+          const base = key === "guide" || key === "dictionary" ? directory : versionDir;
+          if (!base) return { key, file: name, exists: false };
+          const file = path.join(base, name);
+          const stat = await fs.stat(file).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+            return undefined;
+          });
+          return { key, file, exists: !!stat, size: stat?.size, updatedAt: stat?.mtime.toISOString() };
+        }));
+        console.log(JSON.stringify({ dir: directory, snapshot, files }, null, 2));
+      } catch (error) { handleError(error); }
     });
 }

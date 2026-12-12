@@ -4,11 +4,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import axios from "axios";
-import { CRM_BASE_URL, CRM_COOKIE_FILE, DEFAULT_TIMEOUT } from "../config.js";
+import { randomUUID } from "node:crypto";
+import { CRM_BASE_URL, CRM_COOKIE_FILE } from "../config.js";
+import { cliTimeout, previewWrite } from "../middleware/cli-policy.js";
+import { crmId, crmPage, type CrmPage, type CrmPageMetadata } from "./crm-page.js";
 import { getAuthManager } from "../auth/manager.js";
 import { getNeoCrmProvider } from "../auth/neocrm-provider.js";
 import { AuthError } from "./errors.js";
-import type { ApiResponse, QueryResult } from "../types/index.js";
+import type { ApiResponse } from "../types/index.js";
 
 // ---- 常量 ----
 
@@ -25,7 +28,6 @@ const PASSPORT_COOKIE_PREFIXES = [
   "c-full-server-name",
   "resDomain",
   "c-user",
-  "3222329668260181isNeoWeb",
 ];
 
 // 需要定期刷新的会话 Cookie 前缀
@@ -46,12 +48,11 @@ interface CrmActivityRecord {
 interface CrmActivityResponse {
   status: number;
   statusText: string;
-  data: {
+  data: CrmPageMetadata & {
     userList: unknown[];
     commentCountMap: Record<string, number>;
     dataImgMap: Record<string, unknown>;
     dataMap: CrmActivityRecord[][];
-    hasMore: boolean;
     dataNorFileMap: Record<string, unknown>;
     serverTime: number;
   };
@@ -81,15 +82,16 @@ export function getCrmCookie(): string | null {
 export function saveCrmCookie(newCookie: string): void {
   if (getNeoCrmProvider()) throw new AuthError("NeoCRM 隔离模式不向本地认证目录保存 Cookie；请显式提供并核验所属身份。");
   const dir = path.dirname(CRM_COOKIE_FILE);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // 合并已有 cookie 中的长期有效项（passport 等）到新 cookie
   const merged = mergeCookies(getCrmCookie(), newCookie);
 
-  fs.writeFileSync(CRM_COOKIE_FILE, JSON.stringify({
-    cookie: merged,
-    updatedAt: Date.now(),
-  }, null, 2));
+  const temp = `${CRM_COOKIE_FILE}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify({ cookie: merged, updatedAt: Date.now() }), { flag: "wx", mode: 0o600 });
+    fs.renameSync(temp, CRM_COOKIE_FILE);
+  } finally { fs.rmSync(temp, { force: true }); }
 }
 
 /**
@@ -98,6 +100,7 @@ export function saveCrmCookie(newCookie: string): void {
 function mergeCookies(oldCookie: string | null, newCookie: string): string {
   const oldParts = oldCookie ? parseCookies(oldCookie) : {};
   const newParts = parseCookies(newCookie);
+  if (newParts["c-user"] && newParts["c-user"] !== oldParts["c-user"]) return newCookie;
 
   // 新 cookie 中已有的键用新的
   // 旧 cookie 中的 passport 类键保留（如果新 cookie 没有提供）
@@ -180,7 +183,7 @@ export async function loginCrm(): Promise<string> {
         `${CRM_BASE_URL}/neologin/skip/v2/auc/oauth2/token/info`,
         {
           params: { access_token: token },
-          timeout: DEFAULT_TIMEOUT,
+          timeout: cliTimeout(),
           maxRedirects: 0,
           validateStatus: () => true,
           headers: { Cookie: existingCookie || "" },
@@ -207,7 +210,7 @@ export async function loginCrm(): Promise<string> {
     try {
       const resp = await axios.get(CRM_BASE_URL + "/", {
         headers: { Cookie: existingCookie },
-        timeout: DEFAULT_TIMEOUT,
+        timeout: cliTimeout(),
         maxRedirects: 0,
         validateStatus: () => true,
       });
@@ -261,6 +264,7 @@ export async function crmPost<T>(
   params: Record<string, string>,
   options: CrmRequestOptions = {},
 ): Promise<{ status: number; statusText: string; data: T }> {
+  if (!options.readOnly && previewWrite({ method: "POST" })) throw new Error("该 CRM 动作未提供预览，未发送请求");
   const autoRefresh = options.readOnly === true && options.autoRefresh === true && !getNeoCrmProvider();
   let cookie = options.cookie || getCrmCookie();
 
@@ -276,7 +280,7 @@ export async function crmPost<T>(
       `${CRM_BASE_URL}${actionPath}`,
       new URLSearchParams(params).toString(),
       {
-        timeout: DEFAULT_TIMEOUT,
+        timeout: cliTimeout(),
         maxRedirects: 0,
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
@@ -314,14 +318,14 @@ export async function crmPost<T>(
 // ---- 活动记录（跟进） -------
 
 /**
- * 获取活动记录（跟进列表），支持 Cookie 过期自动刷新重试
+ * 获取活动记录（跟进列表），透传下一页信号，不推断总数。
  */
 export async function fetchActivityRecords(
   objectId: number,
   itemId: string,
   pageNo = 1,
   pageSize = 20,
-): Promise<ApiResponse<QueryResult>> {
+): Promise<ApiResponse<CrmPage | null>> {
   const cookie = getCrmCookie();
   if (!cookie) {
     throw new Error("CRM Cookie 未配置，请先用浏览器获取 Cookie 后运行: xsy auth crm-cookie");
@@ -342,31 +346,36 @@ export async function fetchActivityRecords(
     `${CRM_BASE_URL}/json/crm_activityrecord/record-search.action`,
     {
       params,
-      timeout: DEFAULT_TIMEOUT,
+      timeout: cliTimeout(),
+      maxRedirects: 0,
       headers: { Cookie: cookie },
       validateStatus: () => true,
     }
   );
 
-  if (response.data.status !== 0) {
+  if (response.status < 200 || response.status >= 300)
+    return { code: response.status, msg: "跟进查询请求失败，请核对 CRM 会话及权限", result: null };
+  if (response.data?.status !== 0) {
     return {
-      code: response.data.status,
-      msg: response.data.statusText || "CRM API error",
-      result: { totalSize: 0, count: 0, records: [] },
+      code: Number.isSafeInteger(response.data?.status) && response.data.status !== 200 ? response.data.status : 502,
+      msg: response.data?.statusText || "跟进查询返回异常，请核对 CRM 会话及权限",
+      result: null,
     };
   }
 
   // 将 dataMap (分组数组) 展平为 records
-  const dataMap = response.data.data?.dataMap || [];
+  const dataMap = response.data.data?.dataMap;
+  if (!Array.isArray(dataMap)) throw new Error("CRM 返回的跟进记录无效");
   const records: Record<string, unknown>[] = [];
   for (const group of dataMap) {
+    if (!Array.isArray(group)) throw new Error("CRM 返回的跟进记录分组无效");
     for (const item of group) {
       records.push({
-        id: String(item.id),
+        id: crmId(item?.id),
         name: item.name,
         createdAt: item.createdAt,
         updatedAt: item.updatedAt,
-        ownerId: String(item.ownerId || ""),
+        ownerId: item.ownerId ? crmId(item.ownerId) : "",
         fromBelongName: item.fromBelongName || "",
         fromName: item.from?.name || "",
       });
@@ -376,11 +385,6 @@ export async function fetchActivityRecords(
   return {
     code: 200,
     msg: "操作成功",
-    result: {
-      totalSize: records.length,
-      count: records.length,
-      records,
-    },
-    ext: [{ hasMore: response.data.data?.hasMore ?? false }],
+    result: crmPage(response.data.data, records, pageNo, pageSize),
   };
 }
