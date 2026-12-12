@@ -29,8 +29,8 @@
     "benchmark:sales": "node --expose-gc node_modules/vite-node/vite-node.mjs scripts/benchmark-sales.ts",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "test:smoke": "npm run build && node scripts/ticket-smoke.mjs",
-    "check": "npm run typecheck && npm test && npm run build && node scripts/ticket-smoke.mjs",
+    "test:smoke": "npm run build && node scripts/ticket-smoke.mjs && node scripts/cli-session-smoke.mjs",
+    "check": "npm run typecheck && npm test && npm run test:smoke",
     "prepublishOnly": "npm run build"
   },
   "keywords": [

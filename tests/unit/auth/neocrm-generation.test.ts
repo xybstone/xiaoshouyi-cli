@@ -89,6 +89,36 @@ describe("NeoCRM 会话的短时复用", () => {
     expect(s.request).toHaveBeenCalledTimes(2);
   });
 
+  it("活跃会话提前核验一次，后续仍检查凭据私有性与身份", async () => {
+    const s = fixture();
+    await s.provider.session();
+    s.advance(26_000);
+    await s.provider.preverify();
+    s.advance(23_000);
+    await s.provider.session();
+    expect(s.getConnection).toHaveBeenCalledTimes(2);
+    expect(s.request).toHaveBeenCalledTimes(1);
+    s.advance(2000);
+    await Promise.all([s.provider.preverify(), s.provider.preverify(), s.provider.session()]);
+    s.advance(15_000);
+    await s.provider.session();
+    expect(s.request).toHaveBeenCalledTimes(2);
+    expect(s.getConnection).toHaveBeenCalledTimes(3);
+    s.publish({ userId: "different" });
+    await expect(s.provider.session()).rejects.toMatchObject({ code: "AUTH_SCOPE_CHANGED" });
+    expect(s.provider.scope()).toBeUndefined();
+  });
+
+  it("定时预核验不续期已过期的授权，不在失败后继续提供上次身份", async () => {
+    const s = fixture();
+    await s.provider.session();
+    s.advance(95_000);
+    await expect(s.provider.preverify()).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    expect(s.provider.scope()).toBeUndefined();
+    expect(s.getAccessToken).not.toHaveBeenCalled();
+    expect(s.request).toHaveBeenCalledTimes(1);
+  });
+
   it("文件原子替换后立即复核，身份切换会清掉可用状态", async () => {
     const s = fixture();
     await s.provider.session();

@@ -2,7 +2,7 @@ import { defineConfig } from "tsup";
 
 const commands = ["src/cli.ts", "src/mcp-server.ts", "src/mcp-http-server.ts"];
 export default defineConfig({
-  entry: [...commands, "src/auth/neocrm-worker.mjs"],
+  entry: [...commands, "src/cli-main.ts", "src/cli-session.ts", "src/auth/neocrm-worker.mjs"],
   format: ["esm"],
   target: "node22",
   dts: { entry: commands },

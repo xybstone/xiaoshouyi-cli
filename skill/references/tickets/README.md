@@ -88,6 +88,23 @@ xsy ticket service-report-preflight "$ticket_id" --template-name '通用派工�
 
 ## 契约配置
 
+### 连续查询与耗时诊断
+
+已经在原 NeoCRM 项目登录的 Linux 或 macOS 用户，可以提前加载依赖、核验身份和读取工单字段。用同一用户在其他终端设置相同的项目路径和配置即可复用。
+
+```sh
+export XSY_NEOCRM_PROJECT=/work/project/neocrm-cli-test
+xsy session start
+xsy session status
+xsy --debug --fields id,status,customItem62__c ticket search --size 1
+xsy session stop
+```
+
+- 会话只处理 `ticket search`、`get`、`batch-get`、`workflow` 和 `timeline`。`prepare`、`execute`、`capabilities` 和其他命令走独立进程。`XSY_CLI_SESSION=0` 可让单次查询也走独立进程。未启动会话时照常查询，已发送给会话的请求遇到断连会报错。
+- `--debug` 把诊断信息写入 stderr。`session` 为 `local` 表示复用，`direct` 表示独立执行。`processMs` 从启动当前 CLI 到输出诊断，`durationMs` 计命令处理时间。`authMs`、`upstreamMs` 分别累计认证与 CRM 请求耗时，并发时可能重叠。`authCacheHits`、`metadataHits` 记录本次调用命中次数。`session status` 只检查本地进程，实际权限以 CRM 查询结果为准。
+- 读取进程使用当前系统用户私有的 Unix 套接字，不开放网络端口。每次读取检查凭据文件及有效期，最多复用 30 秒的凭据检查结果和 60 秒的在线身份核验结果。近期有读取时，进程会在空闲时提前复核。字段定义默认复用 30 秒，设置 `XSY_TICKET_METADATA_TTL_MS=0` 可关闭。业务记录每次重新读取。
+- 会话按安装版本、Node.js 版本、项目路径、契约路径和缓存及并发配置隔离。使用独立的 `XSY_NEOCRM_PROJECT`，不能同时设置 `XSY_ACCESS_TOKEN`、`XSY_CRM_COOKIE` 或 `XSY_API_BASE_URL`。切换账号、修改配置或重新构建前，先用原配置停止会话，再用新配置启动。空闲一小时会自动退出。
+
 ### 复用现有 NeoCRM 登录态进行只读测试
 
 已批准的 `/work/project/neocrm-cli-test` 使用独立加密存储。持续 provider 调用它现有的认证库提供有效 Token 和 API origin；不实现另一套解密、不复制凭据、不改 HOME/XDG，也不写入本项目 .env 或其他认证目录。必要的刷新仍由原库在原隔离目录内完成。每代 Token 与定时服务器身份核验绑定账号、租户和环境，源账号切换后需重启进程并重新准备计划。

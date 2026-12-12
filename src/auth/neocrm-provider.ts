@@ -176,9 +176,23 @@ export class NeoCrmSessionProvider {
   }
 
   async session(): Promise<Session> {
+    return this.readSession("foreground");
+  }
+
+  // Only a recently used local CLI reader takes this path. Never renew a
+  // dormant/expired grant on a timer or extend the validity of an old check.
+  async preverify(): Promise<void> {
+    const cached = this.generation;
+    if (!cached || !this.current || this.pending || this.refreshing) return;
+    const now = this.now();
+    if (now - this.verifiedAt >= this.verifyTtlMs - 10_000) await this.readSession("identity");
+    else if (now - cached.readAt >= 25_000) await this.readSession("credentials");
+  }
+
+  private async readSession(mode: "foreground" | "credentials" | "identity"): Promise<Session> {
     if (this.refreshing) return this.refreshing;
     if (this.pending) return this.pending;
-    this.pending = this.load();
+    this.pending = this.load(mode);
     try {
       return await this.pending;
     } finally {
@@ -230,7 +244,8 @@ export class NeoCrmSessionProvider {
     return scope;
   }
 
-  private async load(): Promise<Session> {
+  private async load(mode: "foreground" | "credentials" | "identity" = "foreground"): Promise<Session> {
+    const early = mode !== "foreground";
     const started = performance.now();
     let cacheHit = false;
     try {
@@ -244,7 +259,11 @@ export class NeoCrmSessionProvider {
         const version = store && await generation(store);
         const now = this.now();
         const cached = this.generation;
-        if (cached && store === cached.store && version === cached.version && this.current &&
+        // Background work is only for the original, still usable generation.
+        // A foreground call must inspect any replacement and handle renewal.
+        if (early && (!cached || store !== cached.store || version !== cached.version || !auth.usable?.(cached.expiry)))
+          throw classifyAuthError({ code: "AUTH_REQUIRED" });
+        if (!early && cached && store === cached.store && version === cached.version && this.current &&
             now >= cached.readAt && now - cached.readAt < 30_000 &&
             now >= this.verifiedAt && now - this.verifiedAt < this.verifyTtlMs && auth.usable?.(cached.expiry)) {
           cacheHit = true;
@@ -257,13 +276,13 @@ export class NeoCrmSessionProvider {
         if (legacyToken && legacyToken !== accessToken) continue;
         if (store && !auth.usable?.(connection)) {
           this.invalidate();
-          if (attempt) throw classifyAuthError({ code: "AUTH_REQUIRED" });
+          if (attempt || early) throw classifyAuthError({ code: "AUTH_REQUIRED" });
           // The original library re-reads inside its cross-process refresh
           // lock and rechecks the generation before committing credentials.
           await auth.getAccessToken();
           continue;
         }
-        const fresh = this.current?.accessToken === accessToken && (!store || cached?.version === version) &&
+        const fresh = mode !== "identity" && this.current?.accessToken === accessToken && (!store || cached?.version === version) &&
           now >= this.verifiedAt && now - this.verifiedAt < this.verifyTtlMs;
         if (!fresh) {
           const raw = await context.transport.request({

@@ -80,6 +80,8 @@ xsy ticket capabilities "$TICKET_ID" --refresh
 xsy ticket workflow "$TICKET_ID" --include-submit-chooser
 ```
 
+频繁用 NeoCRM 登录态查询工单时，先运行一次 `xsy session start`。在 Linux 或 macOS 上，新开的 CLI 进程会复用该用户的本机只读会话，工单数据仍实时获取。用 `xsy session status` 查看进程，`xsy session stop` 结束会话。详见[连续查询与耗时诊断](skill/references/tickets/README.md#连续查询与耗时诊断)。
+
 工单写入统一使用 `ticket prepare` 生成计划，核对目标、字段和指纹后再用 `ticket execute` 提交。通用的 `create`、`update`、`delete` 会拒绝写入 `fieldJob`。创建已内置，其他动作取决于账号权限、业务类型和已加载的契约。
 
 **提交结果不确定时，请先回查原操作**，运行 `xsy ticket operation "$OPERATION_ID" --reconcile`。执行退出码 `0` 表示回读通过，`1` 表示拒绝或未落地，`2` 表示结果未知，`3` 表示仍待核验。

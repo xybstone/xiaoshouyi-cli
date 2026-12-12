@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Command } from "commander";
+import { readTimings, withBudget } from "../api/budget.js";
 import { DEFAULT_TIMEOUT } from "../config.js";
 import type { ApiResponse } from "../types/index.js";
 
@@ -9,6 +10,16 @@ interface CliPolicy {
 }
 
 const requests = new AsyncLocalStorage<CliPolicy>();
+const timings = new WeakMap<Command, ReturnType<typeof readTimings>>();
+
+export function withReadTimings<T>(command: Command, tool: string, signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+  return withBudget(tool, signal, tool === "tickets_batch_get", async () => {
+    try { return await fn(); }
+    finally {
+      if (command.optsWithGlobals().debug) timings.set(command, readTimings());
+    }
+  });
+}
 
 export function withCliPolicy<T>(command: Command, operation: () => Promise<T>): Promise<T> {
   const options = command.optsWithGlobals();
@@ -27,7 +38,7 @@ export function previewWrite(operation: Record<string, unknown>): ApiResponse | 
   return { code: 200, msg: "仅预览，未发送请求", result: { dryRun: true, ...operation } };
 }
 
-export function installCliPolicy(program: Command): void {
+export function installCliPolicy(program: Command, diagnostic: (line: string) => void = line => console.error(line)): void {
   program
     .option("--format <format>", "输出格式: json | table | raw", "json")
     .option("--jq <expr>", "暂不支持，请将输出传给 jq")
@@ -57,11 +68,12 @@ export function installCliPolicy(program: Command): void {
   });
   program.hook("postAction", (_, command) => {
     const options = command.optsWithGlobals();
-    if (options.debug || options.verbose) console.error(JSON.stringify({
+    if (options.debug || options.verbose) diagnostic(JSON.stringify({
       command: [command.parent?.name(), command.name()].join(" "),
       durationMs: Math.round(performance.now() - startedAt),
       exitCode: process.exitCode ?? 0,
-      ...(options.debug ? { dryRun: options.dryRun === true, format: options.format } : {}),
+      ...(options.debug ? { dryRun: options.dryRun === true, format: options.format, ...timings.get(command),
+        processMs: Math.round(performance.now()), session: "direct" } : {}),
     }));
   });
 }

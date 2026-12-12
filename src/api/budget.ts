@@ -28,6 +28,13 @@ const context = new AsyncLocalStorage<Scope>();
 export function readSignal() {
   return context.getStore()?.signal;
 }
+// Per-invocation counters only. Aggregate tools may contain concurrent calls.
+export function readTimings() {
+  const scope = context.getStore();
+  if (!scope) return;
+  const { requests, queueMs, upstreamMs, authMs, authChecks, authCacheHits, metadataHits, metadataMisses, metadataJoined } = scope;
+  return { requests, queueMs, upstreamMs, authMs, authChecks, authCacheHits, metadataHits, metadataMisses, metadataJoined };
+}
 export function observeAuth(elapsedMs: number, cacheHit: boolean) {
   const scope = context.getStore();
   if (scope) {
