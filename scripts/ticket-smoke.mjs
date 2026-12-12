@@ -1,7 +1,7 @@
 // 验证已构建入口。固定使用非真实 Token 和回环 API 地址，不连接 CRM。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,13 +37,23 @@ try {
   if (sqlite) {
     const file = JSON.parse(cli(["data", "status"]).stdout).file;
     assert(file.startsWith(env.XSY_DATA_DIR + path.sep));
-    mkdirSync(path.dirname(file), { recursive: true });
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const db = new sqlite.DatabaseSync(file);
+    chmodSync(file, 0o600);
     db.exec(`CREATE TABLE records(object TEXT, body TEXT);
       CREATE TABLE snapshots(object TEXT, watermark INTEGER);
       INSERT INTO snapshots VALUES('fieldJob',1234);
       INSERT INTO records VALUES('fieldJob','{"entityType":1,"status":9,"customItem62__c":4}');`);
+    db.exec(`CREATE TABLE warehouse_identity(scope TEXT);
+      CREATE TABLE jobs(object TEXT, lower_ms INTEGER, upper_ms INTEGER, remaining INTEGER);
+      ALTER TABLE snapshots ADD COLUMN generation TEXT;
+      UPDATE snapshots SET generation='test';`);
+    db.prepare("INSERT INTO warehouse_identity VALUES (?)").run(path.basename(path.dirname(file)));
     db.close();
+    const offline = JSON.parse(cli(["data", "status", "--offline"]).stdout);
+    assert.equal(offline.authorization, "local_only_not_revalidated");
+    assert.equal(offline.snapshots[0].watermark, 1234);
+    assert.equal(JSON.parse(cli(["data", "ticket-summary", "--offline"]).stdout).total, 1);
     const summary = JSON.parse(cli(["data", "ticket-summary"]).stdout);
     assert.equal(summary.total, 1);
     assert.equal(summary.business.unknown, 1);

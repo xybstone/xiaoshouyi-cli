@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, it, expect, vi } from "vitest";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { syncObject, ticketSummary, warehousePath, warehouseStatus } from "../../src/data/warehouse.js";
 import { getApiClient, resetApiClient } from "../../src/api/client.js";
 
-vi.mock("../../src/auth/scope.js", () => ({ accountScopeHash: async () => process.env.TEST_ACCOUNT }));
+vi.mock("../../src/auth/scope.js", () => ({
+  accountScopeHash: async () => process.env.TEST_ACCOUNT,
+  offlineAccountScopeHash: async () => process.env.TEST_LOCAL_ACCOUNT,
+}));
 vi.mock("../../src/auth/manager.js", () => ({
   getAuthManager: () => ({
     getToken: async () => "synthetic",
@@ -24,15 +27,39 @@ beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), "xsy-sync-"));
   vi.stubEnv("XSY_DATA_DIR", directory);
   vi.stubEnv("TEST_ACCOUNT", "a");
+  vi.stubEnv("TEST_LOCAL_ACCOUNT", "a");
   cursors.length = 0;
   interrupt = false;
   rows = [row(1)];
   getApiClient().defaults.adapter = async (config) => {
     const query = config.params.q;
+    const probe = query.match(/updatedAt < (\d+) or updatedAt >= (\d+) or updatedAt is null/);
+    if (probe) {
+      const invalid = rows.filter(
+        (row) => row.updatedAt < Number(probe[1]) || row.updatedAt >= Number(probe[2]),
+      );
+      return {
+        config,
+        status: 200,
+        statusText: "",
+        headers: {},
+        data: {
+          code: 200,
+          result: {
+            totalSize: invalid.length,
+            count: Math.min(1, invalid.length),
+            records: invalid.slice(0, 1),
+          },
+        },
+      };
+    }
+    const [, from, until] = query.match(/updatedAt >= (\d+) and updatedAt < (\d+)/);
     const cursor = Number(query.match(/and id > (\d+)/)?.[1] ?? 0);
     cursors.push(cursor);
     if (cursor && interrupt) throw new Error("network interruption");
-    const filtered = rows.filter((row) => row.id > cursor);
+    const filtered = rows.filter(
+      (row) => row.id > cursor && row.updatedAt >= Number(from) && row.updatedAt < Number(until),
+    );
     const records = filtered.slice(0, 100);
     return {
       config,
@@ -44,6 +71,7 @@ beforeEach(() => {
   };
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   resetApiClient();
   vi.unstubAllEnvs();
   rmSync(directory, { recursive: true, force: true });
@@ -102,4 +130,86 @@ it("rejects omitted columns and drift while keeping the prior version intact", a
   rows.pop();
   await expect(syncObject(selection)).rejects.toThrow(/总数改变/);
   expect((await warehouseStatus()).snapshots[0].rows).toBe(1);
+});
+
+it("fails closed on seconds, mixed units and silent drift, but syncs a declared second source", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const seconds = Math.floor(now / 1000);
+  rows = [{ ...row(1), updatedAt: seconds - 1 }];
+  await expect(syncObject(selection)).rejects.toThrow(/time-unit/);
+  expect((await warehouseStatus()).snapshots).toEqual([]);
+  const opts = { ...selection, timeUnit: "s" as const, overlapMs: 0 };
+  expect(await syncObject(opts)).toMatchObject({ rowsInWindow: 1, until: seconds * 1000 });
+  clock.mockReturnValue(now + 60000);
+  rows = [{ ...row(1), updatedAt: seconds, amount: "130" }];
+  expect(await syncObject(opts)).toMatchObject({ rowsInWindow: 1, from: seconds * 1000 });
+  const before = (await warehouseStatus()).snapshots;
+  rows.push(row(2));
+  await expect(syncObject(opts)).rejects.toThrow(/time-unit/);
+  await expect(syncObject(selection)).rejects.toThrow(/--full/);
+  expect((await warehouseStatus()).snapshots).toEqual(before);
+  const db = new DatabaseSync(await warehousePath(), { readOnly: true });
+  try {
+    expect(JSON.parse(String(db.prepare("SELECT body FROM records").get()!.body)).amount).toBe("130");
+  } finally {
+    db.close();
+  }
+});
+it("checks timestamps even after an empty publication and accepts early millisecond dates", async () => {
+  rows = [];
+  await syncObject(selection);
+  rows = [{ ...row(1), updatedAt: 1767225600 }];
+  await expect(syncObject(selection)).rejects.toThrow(/time-unit/);
+  rows = [{ ...row(1), updatedAt: Date.UTC(1999, 11, 31) }];
+  expect(await syncObject({ ...selection, full: true })).toMatchObject({ rowsInWindow: 1 });
+});
+it("binds offline reads to a private published account and rejects swapped or public snapshots", async () => {
+  rows = [{ ...row(1), ...{ entityType: 1, status: 1, customItem62__c: 1 } }];
+  await syncObject({ object: "fieldJob", fields: ["entityType", "status", "customItem62__c"] });
+  const file = await warehousePath();
+  vi.stubEnv("TEST_ACCOUNT", "unavailable");
+  expect(await ticketSummary([], true)).toMatchObject({
+    total: 1,
+    authorization: "local_only_not_revalidated",
+  });
+  vi.stubEnv("TEST_LOCAL_ACCOUNT", "b");
+  await expect(warehouseStatus(true)).rejects.toThrow(/私有/);
+  vi.stubEnv("TEST_LOCAL_ACCOUNT", "a");
+  chmodSync(file, 0o644);
+  await expect(warehouseStatus(true)).rejects.toThrow(/私有/);
+  chmodSync(file, 0o600);
+  const db = new DatabaseSync(file);
+  db.exec("UPDATE warehouse_identity SET scope='b'");
+  db.close();
+  await expect(warehouseStatus(true)).rejects.toThrow(/绑定/);
+});
+it("requires legacy snapshots to be rebuilt and replaces indexed lookups and caches on publish", async () => {
+  const file = await warehousePath();
+  mkdirSync(dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE snapshots(object TEXT PRIMARY KEY, projection TEXT, watermark INTEGER, mode TEXT, published INTEGER);
+    INSERT INTO snapshots VALUES ('order','{}',1,'full',1);
+    CREATE TABLE records(object TEXT,id TEXT,body TEXT,PRIMARY KEY(object,id)) WITHOUT ROWID`);
+  db.close();
+  await expect(syncObject(selection)).rejects.toThrow(/--full/);
+  const options = { object: "order", fields: ["po"] };
+  rows = [{ ...row(1), ...{ po: " A " } }];
+  await syncObject({ ...options, full: true });
+  const cache = join(dirname(file), `parquet-${(await warehouseStatus()).snapshots[0].generation}`);
+  mkdirSync(cache);
+  await syncObject(options);
+  expect(existsSync(cache)).toBe(true);
+  rows = [{ ...row(1), ...{ po: "B" } }];
+  await syncObject(options);
+  expect(existsSync(cache)).toBe(false);
+  const lookup = new DatabaseSync(file, { readOnly: true });
+  try {
+    const sql =
+      "SELECT body FROM records INDEXED BY records_lookup WHERE object=? AND lookup=? ORDER BY id LIMIT 2";
+    expect(lookup.prepare(sql).get("order", "A")).toBeUndefined();
+    expect(lookup.prepare(sql).get("order", "B")).toBeDefined();
+    expect(lookup.prepare("EXPLAIN QUERY PLAN " + sql).get("order", "B")?.detail).toContain("records_lookup");
+  } finally {
+    lookup.close();
+  }
 });

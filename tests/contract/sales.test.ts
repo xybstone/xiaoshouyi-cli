@@ -72,7 +72,7 @@ describe("sales reconciliation", () => {
   const compare = () => callMcpTool(comparison, { orderNo });
   function setup(amount: unknown, products: unknown[], quotes: unknown[], orderOverrides = {}) {
     mockCRM((sql, offset, size) => {
-      if (sql.includes(" from order ")) return page([{ id: 1, po: orderNo, amount, orderRelQuotationEntity: 2, ...orderOverrides }]);
+      if (sql.includes(" from order ")) return page([{ id: 1, po: orderNo, amount, lineItemCount: products.length, orderRelQuotationEntity: 2, ...orderOverrides }]);
       if (sql.includes(" from quote ")) return page([{ id: 2 }]);
       const isQuote = sql.includes(" from quoteLine ");
       const amounts = isQuote ? quotes : products;
@@ -110,6 +110,115 @@ describe("sales reconciliation", () => {
     setup(1, [1], [1], { lineItemCount: 2 });
     await expect(compare()).resolves.toMatchObject({ reconciliation: { status: "无法核对" } });
   });
+
+  it.each([undefined, null, "", "N/A", -1, 1.5, false, 0, 2])("rejects missing, invalid or inconsistent lineItemCount %j", async lineItemCount => {
+    setup(100, [100], [100], { lineItemCount });
+    await expect(compare()).resolves.toMatchObject({
+      meta: { complete: false },
+      reconciliation: {
+        status: "无法核对", orderAmount: 100, orderProductAmount: 100, quoteAmount: 100,
+        flags: [expect.stringMatching(/订单主表.*明细数/)], diffs: { orderVsOrderProducts: null, orderVsQuoteLines: null },
+      },
+    });
+  });
+
+  const singleOrder = { id: 1, po: orderNo, amount: 100, lineItemCount: 1, orderRelQuotationEntity: { id: "2" } };
+  const product = { id: 4, priceTotal: 100, orderId: "1" };
+  const quoteLine = { id: 5, amountDomestic: 100, [link]: { id: 2 } };
+
+  function respondToOrder(overrides: Record<string, unknown>) {
+    const responses: Record<string, unknown> = {
+      order: page([singleOrder]), quote: page([{ id: 2 }]), orderProduct: page([product]), quoteLine: page([quoteLine]),
+      ...overrides,
+    };
+    mockCRM(sql => responses[sql.match(/ from (\w+) /)![1]]);
+  }
+
+  it.each([
+    [undefined, "missing"], [null, "missing"], ["", "missing"],
+    [0, "invalid"], [{ id: "" }, "invalid"], [{}, "invalid"], [99, "mismatched"], [{ id: "99" }, "mismatched"],
+  ] as const)("rejects incomplete parent links %j even when both visible sums match", async (reference, issue) => {
+    respondToOrder({
+      orderProduct: page([{ id: 4, priceTotal: 100, ...(reference === undefined ? {} : { orderId: reference }) }]),
+      quoteLine: page([{ id: 5, amountDomestic: 100, ...(reference === undefined ? {} : { [link]: reference }) }]),
+    });
+    await expect(compare()).resolves.toMatchObject({
+      order: singleOrder, meta: { complete: false },
+      reconciliation: {
+        status: "无法核对", orderAmount: 100,
+        flags: [expect.stringContaining("orderId"), expect.stringContaining(link)],
+        coverage: {
+          orderProducts: { declaredCount: 1, links: { [issue]: 1 }, visibleAmount: 100 },
+          quoteLines: { declaredCount: null, links: { [issue]: 1 }, visibleAmount: 100 },
+        },
+        diffs: { orderVsOrderProducts: null, orderVsQuoteLines: null },
+      },
+    });
+  });
+
+  it("checks every page and hides unrelated lines without repeating their offsets", async () => {
+    respondToOrder({ quoteLine: page([{ ...quoteLine, [link]: 99 }, { id: 6, amountDomestic: 0, [link]: 2 }]) });
+    await expect(callMcpTool(comparison, { orderNo, lineLimit: 1 })).resolves.toMatchObject({
+      quoteLines: [], meta: { quoteLines: { returned: 0, nextOffset: 1 } },
+      reconciliation: { status: "无法核对", orderProductAmount: 100, quoteAmount: null },
+    });
+    mockCRM((sql, offset, size) => {
+      if (sql.includes(" from order ")) return page([{ ...singleOrder, lineItemCount: 101 }]);
+      if (sql.includes(" from quote ")) return page([{ id: 2 }]);
+      if (sql.includes(" from quoteLine ")) return page([quoteLine]);
+      return offset ? page([{ id: 101, priceTotal: 0 }], 101)
+        : page(Array.from({ length: size }, (_, i) => ({ id: i + 1, priceTotal: 1, orderId: 1 })), 101);
+    });
+    await expect(callMcpTool(comparison, { orderNo, lineLimit: 1 })).resolves.toMatchObject({
+      orderProducts: [{ id: 1 }], reconciliation: {
+        status: "无法核对", flags: [expect.stringContaining("orderId")],
+        coverage: { orderProducts: { links: { matched: 100, missing: 1 }, visibleAmount: 100 } },
+      },
+    });
+  });
+
+  it.each([page([]), page([{ id: 3 }]), page([{ id: 2 }], 2), { code: 403 }, { code: "404" }])(
+    "retains visible amounts if the quote is missing, ambiguous or denied %#", async quote => {
+      respondToOrder({ quote });
+      await expect(compare()).resolves.toMatchObject({
+        order: singleOrder, quote: null, quoteLines: [quoteLine], orderProducts: [product], meta: { complete: false },
+        reconciliation: {
+          status: "无法核对", orderAmount: 100, orderProductAmount: 100, quoteAmount: 100,
+          flags: [expect.stringContaining("报价单")],
+        },
+      });
+    },
+  );
+
+  it.each([undefined, "", null, { id: 0 }, "bad"])("retains order totals without requesting invalid quotation ID %j", async orderRelQuotationEntity => {
+    respondToOrder({ order: page([{ ...singleOrder, orderRelQuotationEntity }]) });
+    await expect(compare()).resolves.toMatchObject({
+      reconciliation: { status: "无法核对", orderAmount: 100, orderProductAmount: 100, quoteAmount: null },
+    });
+    expect(queries).toHaveLength(2);
+  });
+
+  it("treats quote quantity as distinct from the number of visible lines", async () => {
+    respondToOrder({ quote: page([{ id: 2, quotationQuantity: 70 }]) });
+    await expect(compare()).resolves.toMatchObject({
+      meta: { complete: true }, reconciliation: {
+        status: "一致", coverage: { quoteLines: { declaredCount: null, links: { matched: 1 } } },
+      },
+    });
+  });
+
+  it.each([{ code: "403" }, page([quoteLine], 2), { code: 200, result: { records: [quoteLine], totalSize: 1 } }])(
+    "keeps the readable side on an incomplete or denied detail response %#", async quoteLineResponse => {
+      respondToOrder({ quoteLine: quoteLineResponse });
+      await expect(compare()).resolves.toMatchObject({
+        order: singleOrder, orderProducts: [product],
+        meta: { complete: false, quoteLines: { totalSize: null, complete: false } },
+        reconciliation: {
+          status: "无法核对", orderProductAmount: 100, quoteAmount: null, flags: [expect.stringContaining("报价行读取不完整")],
+        },
+      });
+    },
+  );
 
   it("does not select the first duplicate or issue follow-up queries", async () => {
     mockCRM(() => page([{ id: 1, po: orderNo }, { id: 2, po: orderNo }]));

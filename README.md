@@ -93,18 +93,19 @@ xsy ticket workflow "$TICKET_ID" --include-submit-chooser
 | 本机 Streamable HTTP | 运行 `xsy-mcp-http` | URL 填 `http://127.0.0.1:3333/mcp` |
 | 局域网 Streamable HTTP | [配置监听地址和访问令牌](skill/references/mcp.md#局域网接入) | 使用服务端地址和 Bearer 令牌 |
 
-默认不写入 CRM。连接后可调用 `tickets_capabilities` 检查工具，再用 `tickets_search` 验证 CRM 读取。订单、报价、月报、工单工具和写入授权见 [MCP 接入指南](skill/references/mcp.md)。
+HTTP 服务的 `/health` 检查进程，配置服务令牌后可用 `/ready` 验证 CRM 工单读取。默认不写入 CRM。连接后可调用 `tickets_capabilities` 检查工具，再用 `tickets_search` 验证 CRM 读取。订单、报价、月报、工单工具和写入授权见 [MCP 接入指南](skill/references/mcp.md)。
 
 ## 数据同步与分析
 
 | 目标 | 从这里开始 |
 | --- | --- |
 | 同步对象字段、枚举和关联关系 | `xsy crm sync`，详见[字段资料与旧缓存迁移](skill/references/crm/README.md) |
-| 下载订单、订单产品和报价行 | `xsy data sync`，用 `xsy data status` 查看同步进度 |
+| 下载订单、订单产品、报价和报价行 | `xsy data sync`，用 `xsy data status` 查看同步进度 |
+| 维护期间查看已有快照 | `xsy data status --offline`、`xsy data analyze --offline` |
 | 统计工单状态和阶段 | `xsy data sync fieldJob` 后运行 `xsy data ticket-summary` |
 | 在本地分析销售额、对账和 BOM | [安装 Python 分析依赖](skill/references/data.md#本地销售分析) 后运行 `xsy data analyze` |
 
-首次同步业务数据前，请核对租户的更新时间字段。增量同步、断点续传、全量核对和工单分类规则见[本地数据指南](skill/references/data.md)。
+首次同步前核对各对象的更新时间字段和单位。默认毫秒，秒级字段用 `--time-unit s`。升级旧快照需联网执行一次 `xsy data sync --full`。增量同步、断点续传、全量核对和工单分类规则见[本地数据指南](skill/references/data.md)。
 
 ## 开发与测试
 

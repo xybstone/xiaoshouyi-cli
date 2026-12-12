@@ -30,11 +30,17 @@ class LineWindow {
   totalSize = 0;
   private bytes = 0;
   private full = false;
+  private inspected = 0;
 
   constructor(readonly options: LineOptions, private readonly maxBytes: number) {}
 
-  append(row: SalesRecord, position: number) {
-    if (position < this.options.lineOffset || this.full || this.records.length >= this.options.lineLimit) return;
+  append(row: SalesRecord, position: number, mismatched = false) {
+    if (position < this.options.lineOffset || this.atCapacity) return;
+    // Count a foreign row's position for pagination, but don't display it under this order.
+    if (mismatched) {
+      this.inspected++;
+      return;
+    }
     this.bytes += Buffer.byteLength(JSON.stringify(row));
     if (this.bytes > this.maxBytes) {
       if (!this.records.length) throw new SalesDataError("单条明细超过响应预算，请减少订单数量或按订单号单独查询");
@@ -42,15 +48,42 @@ class LineWindow {
       return;
     }
     this.records.push(row);
+    this.inspected++;
   }
 
-  get meta() { return pageMeta(this.totalSize, this.records.length, this.options.lineOffset); }
-  get atCapacity() { return this.full || this.records.length >= this.options.lineLimit; }
+  get meta() {
+    const scanned = pageMeta(this.totalSize, this.inspected, this.options.lineOffset);
+    const meta = { ...scanned, returned: this.records.length, truncated: this.records.length < this.totalSize };
+    return this.amounts.readError ? {
+      ...meta, totalSize: this.totalSize || null, nextOffset: null, truncated: true, complete: false,
+    } : meta;
+  }
+  get atCapacity() { return this.full || this.inspected >= this.options.lineLimit; }
 }
 
 function quotation(order: SalesRecord): string | undefined {
   const value = order.orderRelQuotationEntity;
   return value === undefined || value === null || value === "" ? undefined : referenceId(value);
+}
+
+function readIssue(error: unknown) {
+  if (error instanceof SalesDataError) return error.message;
+  if (error instanceof PermissionError) return "当前账号无权读取";
+  const code = error instanceof ApiError ? error.code : isAxiosError(error) ? error.response?.status : undefined;
+  if (code === 403) return "当前账号无权读取";
+  if (code === 404) return "记录不存在或不可见";
+  // Authentication, transport and cancellation failures still belong to the gateway.
+  throw error;
+}
+
+function lineLink(value: unknown, expectedId: string) {
+  if (value == null || value === "") return "missing";
+  try {
+    return referenceId(value) === expectedId ? "matched" : "mismatched";
+  } catch (error) {
+    if (error instanceof SalesDataError) return "invalid";
+    throw error;
+  }
 }
 
 async function readLines(id: string, options: LineOptions, table: "orderProduct" | "quoteLine", full: boolean, signal: AbortSignal, bytes = lineBytes) {
@@ -59,14 +92,20 @@ async function readLines(id: string, options: LineOptions, table: "orderProduct"
   const link = isQuote ? quoteLink : "orderId";
   const sql = `select ${isQuote ? quoteLineFields : productFields} from ${table} where ${link} = ${id}`;
   let index = full ? 0 : options.lineOffset;
-  for await (const page of queryPages(sql, index, full ? Infinity : options.lineLimit, signal)) {
-    lines.totalSize = page.totalSize;
-    for (const row of page.records) {
-      if (link in row && referenceId(row[link]) !== id) throw new SalesDataError("明细未关联至所请求的订单或报价单");
-      if (full) lines.amounts.add(row[isQuote ? "amountDomestic" : "priceTotal"]);
-      lines.append(row, index++);
+  try {
+    for await (const page of queryPages(sql, index, full ? Infinity : options.lineLimit, signal)) {
+      lines.totalSize = page.totalSize;
+      for (const row of page.records) {
+        const relation = lineLink(row[link], id);
+        if (!full && link in row && relation !== "matched") throw new SalesDataError("明细未关联至所请求的订单或报价单");
+        if (full) lines.amounts.add(row[isQuote ? "amountDomestic" : "priceTotal"], relation);
+        lines.append(row, index++, relation === "mismatched");
+      }
+      if (!full && lines.atCapacity) break;
     }
-    if (!full && lines.atCapacity) break;
+  } catch (error) {
+    if (!full) throw error;
+    lines.amounts.readError = readIssue(error);
   }
   return lines;
 }
@@ -78,6 +117,17 @@ async function getQuote(id: string, signal: AbortSignal) {
   return page.records[0] ?? null;
 }
 
+async function readQuote(id: string | undefined, signal: AbortSignal, compare: boolean) {
+  if (!id) return { quote: null, issue: "订单缺少有效的关联报价单 ID" };
+  try {
+    const quote = await getQuote(id, signal);
+    return { quote, issue: quote ? undefined : "关联报价单不存在或不可见" };
+  } catch (error) {
+    if (!compare) throw error;
+    return { quote: null, issue: `关联报价单读取失败，${readIssue(error)}` };
+  }
+}
+
 export async function orderDetail(options: LineOptions & { orderNo: string }, compare = false) {
   try {
     const matches = await queryPage(`select ${orderFields} from order where po = '${escapeSql(options.orderNo)}'`, { size: 2 });
@@ -85,27 +135,30 @@ export async function orderDetail(options: LineOptions & { orderNo: string }, co
     if (matches.totalSize !== 1) throw new SalesDataError(`订单号匹配 ${matches.totalSize} 笔订单，无法唯一选定`);
     const order = matches.records[0];
     if (order.po !== options.orderNo) throw new SalesDataError("查询结果与请求订单号不匹配");
-    const quotationId = quotation(order);
-    const [quote, lines, products] = await readTogether(signal => Promise.all([
-      quotationId ? getQuote(quotationId, signal) : null,
+    let quotationId: string | undefined;
+    try {
+      quotationId = quotation(order);
+    } catch (error) {
+      if (!compare || !(error instanceof SalesDataError)) throw error;
+    }
+    const [{ quote, issue }, lines, products] = await readTogether(signal => Promise.all([
+      readQuote(quotationId, signal, compare),
       quotationId ? readLines(quotationId, options, "quoteLine", compare, signal) : new LineWindow(options, lineBytes),
       compare ? readLines(recordId(order.id), options, "orderProduct", true, signal) : null,
     ]));
     const meta = { orders: pageMeta(1, 1), quotes: pageMeta(quote ? 1 : 0, quote ? 1 : 0), quoteLines: lines.meta };
     const detail = { order, quote, quoteLines: lines.records };
     if (!products) return { ...detail, meta };
+    const reconciliation = reconcile(order, products.amounts, lines.amounts, issue);
     return {
-      ...detail, orderProducts: products.records, meta: { ...meta, orderProducts: products.meta },
-      reconciliation: reconcile(order, products.amounts, lines.amounts, quote !== null),
+      ...detail, orderProducts: products.records, reconciliation,
+      meta: { ...meta, orderProducts: products.meta, complete: reconciliation.status !== "无法核对" },
     };
   } catch (error) {
     if (!compare) throw error;
-    const denied = error instanceof PermissionError || (error instanceof ApiError && error.code === 403) ||
-      (isAxiosError(error) && error.response?.status === 403);
-    if (!denied && !(error instanceof SalesDataError)) throw error;
     return {
       order: null, quote: null, orderProducts: [], quoteLines: [], meta: { complete: false },
-      reconciliation: { status: "无法核对", flags: [denied ? "当前账号无权读取完整对账数据" : (error as SalesDataError).message] },
+      reconciliation: { status: "无法核对", flags: [readIssue(error)] },
     };
   }
 }

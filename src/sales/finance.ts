@@ -28,8 +28,11 @@ export class LineAmounts {
   included = 0;
   excluded = 0;
   zero = 0;
+  readonly links = { matched: 0, missing: 0, invalid: 0, mismatched: 0 };
+  readError?: string;
 
-  add(value: unknown) {
+  add(value: unknown, link: keyof LineAmounts["links"]) {
+    this.links[link]++;
     const amount = units(value);
     if (amount === null) {
       this.excluded++;
@@ -41,8 +44,26 @@ export class LineAmounts {
     if (amount > 0n) this.positive += amount;
   }
 
-  get complete() { return this.included > 0 && this.excluded === 0; }
-  get coverage() { return { included: this.included, excluded: this.excluded, zero: this.zero }; }
+  get count() { return this.included + this.excluded; }
+  get complete() { return !this.readError && this.included > 0 && this.excluded === 0 && this.links.mismatched === 0; }
+  get coverage() {
+    return {
+      included: this.included, excluded: this.excluded, zero: this.zero,
+      visibleAmount: this.included ? decimal(this.total) : null,
+      links: this.links, readError: this.readError,
+    };
+  }
+
+  problems(label: string, field: string) {
+    const issues: string[] = [];
+    if (this.readError) issues.push(`${label}读取不完整，${this.readError}`);
+    else if (!this.count) issues.push(`没有${label}`);
+    if (this.excluded) issues.push(`${label}金额无效或缺失`);
+    if (this.links.missing) issues.push(`${label}关联字段 ${field} 缺失或为空`);
+    if (this.links.invalid) issues.push(`${label}关联字段 ${field} 无效`);
+    if (this.links.mismatched) issues.push(`${label}关联字段 ${field} 与目标不匹配`);
+    return issues;
+  }
 }
 
 const moneyPolicy = {
@@ -51,15 +72,18 @@ const moneyPolicy = {
   basis: "按原字段值计算，未核实币种与含税口径，未换汇、未调整税额，不代表确收。超过两位有效小数不自动舍入。",
 };
 
-export function reconcile(order: SalesRecord, products: LineAmounts, quotes: LineAmounts, hasQuote: boolean) {
+export function reconcile(order: SalesRecord, products: LineAmounts, quotes: LineAmounts, quoteIssue?: string) {
   const amount = units(order.amount);
   const unavailable: string[] = [];
   if (amount === null) unavailable.push("订单金额无效或缺失");
-  if (!hasQuote) unavailable.push("缺少可读取的关联报价单");
-  if (order.lineItemCount != null && units(order.lineItemCount, 0) !== BigInt(products.included + products.excluded))
+  if (quoteIssue) unavailable.push(quoteIssue);
+  const count = units(order.lineItemCount, 0);
+  const validCount = count !== null && count >= 0n && count <= BigInt(Number.MAX_SAFE_INTEGER);
+  if (order.lineItemCount == null || order.lineItemCount === "") unavailable.push("订单主表缺少明细数 lineItemCount");
+  else if (!validCount) unavailable.push("订单主表明细数 lineItemCount 无效");
+  else if (count !== BigInt(products.count))
     unavailable.push("订单主表记录的明细数与已读取条数不符");
-  if (!products.complete) unavailable.push(products.excluded ? "订单明细金额无效或缺失" : "没有订单明细");
-  if (!quotes.complete) unavailable.push(quotes.excluded ? "报价行金额无效或缺失" : "没有报价行");
+  unavailable.push(...products.problems("订单明细", "orderId"), ...quotes.problems("报价行", "quotationDetailEntityRelQuotationEntity"));
   const flags = [...unavailable];
   const difference = (total: bigint, label?: string) => {
     if (amount === null || unavailable.length) return null;
@@ -79,10 +103,14 @@ export function reconcile(order: SalesRecord, products: LineAmounts, quotes: Lin
     quoteAmount: quotes.complete ? decimal(quotes.total) : null,
     positiveQuoteAmount: quotes.complete ? decimal(quotes.positive) : null,
     policy: {
-      ...moneyPolicy, tolerance: 0.01, sources: ["order.amount", "orderProduct.priceTotal", "quoteLine.amountDomestic"],
-      lineBasis: "按可见订单明细与报价行分别求和，未核实父子行独立计价规则。",
+      ...moneyPolicy, version: "domestic-v2", tolerance: 0.01, sources: ["order.amount", "orderProduct.priceTotal", "quoteLine.amountDomestic"],
+      lineBasis: "订单行数与 order.lineItemCount 核对。报价行只核验当前账号可见的分页总数，未核实全局行数与父子行独立计价规则。",
+      visibleAmount: "仅表示返回行中可解析的金额小计，包含关联未核实的行。无法核对时仅供排查。",
     },
-    coverage: { orderProducts: products.coverage, quoteLines: quotes.coverage },
+    coverage: {
+      orderProducts: { ...products.coverage, declaredCount: validCount ? Number(count) : null },
+      quoteLines: { ...quotes.coverage, declaredCount: null },
+    },
     diffs, flags,
     status: unavailable.length ? "无法核对" : flags.length ? "需要核对" : "一致",
   };

@@ -1,6 +1,7 @@
 // OAuth2 Password Grant 认证管理器
 
 import axios from "axios";
+import { createHash } from "node:crypto";
 import { API_BASE_URL, AUTH_BASE_URL, DEFAULT_TIMEOUT, TOKEN_REFRESH_MARGIN } from "../config.js";
 import type { AuthState, AuthConfig } from "../types/index.js";
 import type { AuthStorage } from "./storage.js";
@@ -316,6 +317,16 @@ export class AuthManager {
 
   getClientId(): string | undefined {
     return this.state?.clientId;
+  }
+
+  // Resolve the same local scope even when the grant has expired. Never refresh here.
+  offlineScopeHash(): string {
+    const hash = (parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+    const base = process.env.XSY_API_BASE_URL || this.getApiBaseUrl();
+    if (process.env.XSY_ACCESS_TOKEN) return hash(["env", base, process.env.XSY_ACCESS_TOKEN]);
+    if (!this.state?.accessToken) throw new AuthError("没有已绑定的本地登录身份");
+    const { tenantId, username, clientId, accessToken } = this.state;
+    return hash(["stored", base, tenantId, username, clientId, tenantId && username ? null : accessToken]);
   }
 
   /** 获取原始密码（不含安全令牌，用于 CRM 登录） */

@@ -69,7 +69,7 @@ xsy-mcp-http
 [
   {"name":"sales","token":"<销售客户端令牌>","tools":["sales_monthly_summary","sales_order_detail"]},
   {"name":"support","token":"<技服客户端令牌>","tools":["tickets_search","tickets_get","tickets_capabilities"]},
-  {"name":"monitor","token":"<监控客户端令牌>","tools":["metrics"]}
+  {"name":"monitor","token":"<监控客户端令牌>","tools":["metrics","ready"]}
 ]
 ```
 
@@ -94,7 +94,7 @@ xsy-mcp-http
 
 **销售口径。** 一体机明细和月报只统计国内业务事业部、金额非负且 `isCube__c=true` 的订单。`productsAmount` 是订单全部产品的数量合计，不能用来推算一体机台数。`XSY_QUOTE_BATCH_SIZE` 默认 20，设为 1 可关闭报价行批量 `IN` 查询。
 
-**金额核对。** 按整数分比较 `order.amount`、`orderProduct.priceTotal` 和 `quoteLine.amountDomestic`，容差 1 分。超过两位有效小数时不自动舍入。订单重号、关键明细缺失、权限不足或分页不完整时无法核对。币种、税额和父子行计价需要结合租户规则判断。标准价格表用于参考，按 `priceBookId`、`XSY_STANDARD_PRICEBOOK_ID`、唯一名称“标准价格表”的顺序选择。
+**金额核对。** 按整数分比较 `order.amount`、`orderProduct.priceTotal` 和 `quoteLine.amountDomestic`，容差 1 分。超过两位有效小数时不自动舍入。订单重号、`lineItemCount` 缺失或不符、关联 ID 缺失或错配、权限不足或分页不完整时返回“无法核对”。可见金额及关联检查见 `reconciliation.coverage`。报价行仅核验可见范围。币种、税额和父子行计价需要结合租户规则判断。标准价格表用于参考，按 `priceBookId`、`XSY_STANDARD_PRICEBOOK_ID`、唯一名称“标准价格表”的顺序选择。
 
 ### 技服工单
 
@@ -121,12 +121,17 @@ xsy-mcp-http
 | `/health` 正常但查询失败 | 核对服务进程使用的 CRM 身份、对象权限和动作契约。`/health` 仅检查进程是否响应 |
 | 工具列表里没有写入工具 | 核对客户端权限、写入开关和签名密钥，修改配置后重启服务 |
 
-`GET /metrics` 使用与 `/health` 相同的令牌认证。独立客户端还需在 `tools` 中包含 `metrics`。每个工具按最近 256 次调用计算 P50/P95，并累计请求次数、排队时间、上游耗时、限流、重试、页数和行数。合并月报的实际请求计入 `sales_monthly_summary.upstream`。未决工单只统计本进程观察到的最近状态及持续时间，最多 1 万项。独立客户端默认记录调用审计，共用令牌可设置 `XSY_MCP_AUDIT=1` 开启。
+`GET /ready` 需要服务令牌，即使监听回环地址也需配置 Bearer 认证。独立客户端还需 `ready` 权限。该接口最多查询一条 `fieldJob` 的 ID，返回认证和工单读取结果，不返回记录。请求总时限为 5 秒，同一进程中的并发探测会合并，成功和失败都缓存 10 秒。`checkedAt` 是探测时间，`cached` 标记缓存命中。HTTP 200 表示工单读取成功，503 时检查 `code`、`checks.authentication` 和 `checks.read`。其他对象、字典和写权限需要单独验证。`/health` 不访问 CRM。
+
+NeoCRM 适配器支持文件和有效期检查时，已核验会话最多复用 30 秒。每次读取都会检查文件权限、版本与有效期。`FORBIDDEN` 表示权限拒绝，`AUTH_REQUIRED` 表示需要登录，`NETWORK_ERROR` 和 `REQUEST_TIMEOUT` 表示连接失败或超时，`AUTH_SCOPE_CHANGED` 表示身份或环境变化。认证上下文首次创建失败后，后续调用可以自动重试初始化。
+
+`GET /metrics` 使用与 `/health` 相同的令牌认证。独立客户端还需在 `tools` 中包含 `metrics`。每个工具按最近 256 次调用计算 P50/P95，并累计请求次数、排队时间、上游耗时、限流、重试、页数和行数。`rejected` 统计入口繁忙拒绝，`errors` 按有限错误码统计，`failures` 包括结果编码、响应超限和入口拒绝。`authChecks`、`authCacheHits`、`authMs` 记录 NeoCRM 认证读取，`upstreamMs` 记录业务传输，`serializationMs` 和 `responseBytes` 记录结果编码耗时和成功返回的字节数。合并月报的实际请求计入 `sales_monthly_summary.upstream`。未决工单只统计本进程观察到的最近状态及持续时间，最多 1 万项。独立客户端默认记录调用审计，共用令牌可设置 `XSY_MCP_AUDIT=1` 开启。
 
 | 设置 | 默认值 | 用途 |
 | --- | ---: | --- |
 | `XSY_MCP_TOOL_TIMEOUT_MS` | 120000 | 工具读取总时限，单位毫秒 |
-| `XSY_MCP_MAX_CALLS` | 32 | 同一进程的并行工具调用上限 |
+| `XSY_MCP_MAX_CALLS` | 32 | 独立执行任务上限。批量任务最多使用上限减 2 的名额，最少可执行 1 个 |
+| `XSY_MCP_MAX_SUBSCRIBERS` | 128 | 同时等待月报的调用总数，包含身份解析。按账号、客户端、参数和北京时间日期合并相同月报 |
 | `XSY_MAX_CONCURRENCY` | 8 | CRM 并发请求上限，默认给交互操作保留两个位置 |
 | `XSY_MAX_QUEUE` | 128 | CRM 请求等待队列上限 |
 | `XSY_MCP_MAX_RESULT_BYTES` | 8388608 | 只读工具的 JSON 返回大小上限，单位字节 |
