@@ -79,10 +79,16 @@ function request(path: string, payload: unknown): RequestSpec {
 export function fieldJobPermissionRequest(): RequestSpec {
   return request(permissionPath, { data: { entityApiKey: "fieldJob", dataId: integer("target.id") } });
 }
+// submitChooser can report an existing approval with either code. Neither
+// authorizes a submission or proves that a particular write succeeded.
+const chooserDiagnostics = new Map<string | number, "ended" | "already_submitted">([
+  [1602002, "ended"], ["1602002", "ended"],
+  [1602004, "already_submitted"], ["1602004", "already_submitted"],
+  [1602120, "already_submitted"], ["1602120", "already_submitted"],
+]);
 export function fieldJobSubmitChooserRequest(diagnostics = false): RequestSpec {
   const result = request(chooserPath, { data: { xObjectApiKey: "fieldJob", dataId: ref("target.id") } });
-  // These two codes are diagnostic read results, never successful transitions.
-  if (diagnostics) result.successValues = [...result.successValues, 1602002, "1602002", 1602004, "1602004"];
+  if (diagnostics) result.successValues = [...result.successValues, ...chooserDiagnostics.keys()];
   return result;
 }
 function id(value: unknown, nullable = false): string | null {
@@ -188,9 +194,8 @@ export async function discoverFieldJobWorkflow(
   let chooser: FieldJobWorkflowDiscovery["chooser"] = { status: "not_requested" };
   if (options.includeSubmitChooser !== false) {
     const raw = object(await reader.readRequest(fieldJobSubmitChooserRequest(true), bindings));
-    if (raw.code === 1602002 || raw.code === "1602002") chooser = { status: "ended" };
-    else if (raw.code === 1602004 || raw.code === "1602004") chooser = { status: "already_submitted" };
-    else chooser = { status: "ready", transition: transition(data(raw)) };
+    const status = typeof raw.code === "number" || typeof raw.code === "string" ? chooserDiagnostics.get(raw.code) : undefined;
+    chooser = status ? { status } : { status: "ready", transition: transition(data(raw)) };
   }
   if ((await reader.context()).key !== context.key) fail("CONTEXT_MISMATCH", "工作流读取过程中身份已变化");
   const ended = chooser.status === "ended" && taskId === null && allowedActions.length === 0 &&

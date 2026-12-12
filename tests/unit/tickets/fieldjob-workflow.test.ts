@@ -71,11 +71,13 @@ describe("通用fieldJob工作流发现", () => {
     expect(reader.calls.map((call) => call.request.path)).not.toContain(expect.stringContaining("preProcessor"));
     expect(template(reader.calls[0].request.payload, reader.calls[0].bindings)).toEqual({ data: { entityApiKey: "fieldJob", dataId: 42 } });
   });
-  it("处理中只表示服务器agree权限，不把它冒充resolve/assign或自动预处理", async () => {
-    const reader = new Reader(); reader.permission = permission(12, false); reader.chooser = { code: "1602004", data: null };
+  it.each(["1602004", 1602120, "1602120"])("处理中识别已提交诊断 %s，只返回服务器权限，不自动预处理", async (code) => {
+    const reader = new Reader(); reader.permission = permission(12, false); reader.chooser = { code, data: null };
     const result = await discoverFieldJobWorkflow(reader, "1");
     expect(result).toMatchObject({ state: "active", task: { id: "12" }, allowedActions: ["agree", "reject"], chooser: { status: "already_submitted" }, coverage: { nextTransition: "unverified" } });
     expect(reader.calls).toHaveLength(2);
+    expect(reader.calls[1].request.successValues).toContain(code);
+    expect(contract("submit").probe!.reads![0].request.successValues).not.toContain(code);
   });
   it("结束需明确服务端结束诊断与无任务/允许动作，不强行把status设为Closed", async () => {
     const reader = new Reader(); reader.permission = permission(null, false); reader.chooser = { code: "1602002", data: null }; reader.parent.status = 9; reader.parent.customItem62__c = 4;
