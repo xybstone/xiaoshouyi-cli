@@ -138,6 +138,32 @@ class OfflineAnalysis(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '1000'):
             analyze(self.file, 'P')
 
+    def test_summary_cache_uses_current_watermarks_and_rejects_damage_or_other_generations(self):
+        self.add('order', 1, po='p', amount='-2.01', signDate__c=1706716800000)
+        self.modern()
+        report = analyze(self.file)
+        self.assertEqual(report['reportCache'], 'published')
+        target = self.file.parent / 'reconciliation.json'
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.db.execute("UPDATE snapshots SET watermark=500 WHERE object='order'")
+        self.db.commit()
+        with patch('scripts.analyze.reconcile', side_effect=AssertionError('unneeded join')):
+            cached = analyze(self.file, offline=True)
+        self.assertEqual(cached['authorization'], 'local_only_not_revalidated')
+        self.assertEqual(cached['watermarks']['order'], 500)
+        self.assertEqual(cached['monthly'][0]['amount'], Decimal('-2.01'))
+        self.assertEqual(cached['reportCache'], 'hit')
+        target.write_bytes(b'broken')
+        self.assertEqual(analyze(self.file, offline=True)['reportCache'], 'temporary')
+        self.assertEqual(target.read_bytes(), b'broken')
+        self.assertEqual(analyze(self.file)['reportCache'], 'published')
+        self.db.execute("UPDATE snapshots SET generation=? WHERE object='quoteLine'", (str(uuid4()),))
+        self.db.commit()
+        self.assertEqual(analyze(self.file)['reportCache'], 'published')
+        self.db.execute("DELETE FROM snapshots WHERE object='quote'")
+        self.db.commit()
+        self.assertEqual(analyze(self.file)['missingSnapshots'], ['quote'])
+
     def test_a_visible_matching_line_does_not_prove_an_unlinked_quote_line_is_irrelevant(self):
         self.add('order', 1, po='P', signDate__c=1706716800000, amount=10, orderRelQuotationEntity=1, lineItemCount=1)
         self.add('quote', 1)

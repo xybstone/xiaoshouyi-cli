@@ -12,6 +12,7 @@ import {
   type RecordData,
   type RequestSpec,
   type TicketBackend,
+  type TicketContext,
   type TicketPlan,
   type TicketAction,
 } from "./types.js";
@@ -176,14 +177,16 @@ export async function recheckBindings(
   if (!plan.referenceBindings?.length) return;
   validateBindingContext(plan.referenceBindings, plan.input, record);
   const resolver = new TicketReferences(backend, registry.config.references, registry.config.scope);
-  for (const { field, reference, id, contractHash } of plan.referenceBindings) {
+  for (const { field, reference, contractHash } of plan.referenceBindings) {
     assertReferenceKind(plan.action, field, reference.kind);
     if (contractHash !== registry.referenceHash(reference.kind))
       fail("PLAN_STALE", `引用契约已变更: ${field}`);
+  }
+  await mapTicketReads(plan.referenceBindings, async ({ field, reference, id }) => {
     const fresh = await resolver.resolve(reference);
     if (fresh.status !== "resolved" || fresh.id !== id)
       fail("PLAN_STALE", `引用不再唯一匹配原目标或资格已变更: ${field}`);
-  }
+  });
 }
 export const prepareWithReferencesSchema = prepareSchema.extend({
   references: z.array(z.object({
@@ -215,6 +218,17 @@ export class TicketReferences {
     },
   ) {}
 
+  assertScope(context: TicketContext) {
+    if (!this.scope || !context.identityVerified)
+      fail("IDENTITY_UNVERIFIED", "引用读取的当前租户与账号范围尚未核验");
+    if (
+      context.apiBaseUrl !== this.scope.apiBaseUrl ||
+      context.crmBaseUrl !== this.scope.crmBaseUrl ||
+      context.tenantId !== this.scope.tenantId ||
+      (this.scope.subjectId && context.subjectId !== this.scope.subjectId)
+    ) fail("CONTEXT_MISMATCH", "引用契约范围与当前身份不符或尚未核验");
+  }
+
   async resolve(raw: ReferenceInput): Promise<ReferenceResult> {
     const input = parseInput(referenceInputSchema, raw);
     const contract = this.contracts.find((c) => c.kind === input.kind);
@@ -230,14 +244,7 @@ export class TicketReferences {
     if (!contract || contract.verification !== "verified")
       return blocked("UNVERIFIED", "该引用对象、名称字段或读取协议尚未核验");
     const context = await this.backend.context();
-    if (!this.scope || !context.identityVerified)
-      fail("IDENTITY_UNVERIFIED", "引用读取的当前租户与账号范围尚未核验");
-    if (
-      context.apiBaseUrl !== this.scope.apiBaseUrl ||
-      context.crmBaseUrl !== this.scope.crmBaseUrl ||
-      context.tenantId !== this.scope.tenantId ||
-      (this.scope.subjectId && context.subjectId !== this.scope.subjectId)
-    ) fail("CONTEXT_MISMATCH", "引用契约范围与当前身份不符或尚未核验");
+    this.assertScope(context);
     if (!contract.query && (input.poolId || input.departmentId))
       return blocked("REFERENCE_CONSTRAINT_UNVERIFIED", "当前选项契约没有可核验的池或部门约束读取");
 

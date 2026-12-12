@@ -100,14 +100,18 @@ xsy-mcp-http
 
 | 用途 | 工具 |
 | --- | --- |
-| 检索、详情和引用解析 | `tickets_search`、`tickets_get`、`tickets_reference_resolve` |
+| 检索、详情和引用解析 | `tickets_search`、`tickets_get`、`tickets_batch_get`、`tickets_reference_resolve` |
 | 动作能力、流程和时间线 | `tickets_capabilities`、`tickets_workflow`、`tickets_timeline` |
 | 独立服务报告预检 | `tickets_service_report_preflight` |
 | 准备计划、读取或核对操作 | `tickets_prepare`、`tickets_operation_get` |
 | 下载附件及核对上传文件 | `tickets_attachment_download`、`tickets_attachment_download_uploaded` |
 | 需宿主签名的执行和人工核对 | `tickets_execute`、`tickets_operation_review` |
 
-默认的 11 个工单工具不写 CRM。准备计划、回查和下载可能写入本地私有文件。通过 `XSY_TICKET_CONTRACTS` 加载已核验的动作契约，`XSY_TICKET_STATE_DIR` 指定操作账本目录。
+默认的 12 个工单工具不写 CRM。准备计划、回查和下载可能写入本地私有文件。通过 `XSY_TICKET_CONTRACTS` 加载已核验的动作契约，`XSY_TICKET_STATE_DIR` 指定操作账本目录。
+
+已有工单 ID 时可用 [tickets_batch_get](tickets/README.md#批量读取) 一次读取至多 100 张工单。独立客户端需在 `tools` 授权列表里加入该工具。
+
+常驻 HTTP 和 stdio 服务在 `tickets_search`、`tickets_get`、`tickets_batch_get`、`tickets_timeline` 和 `tickets_workflow` 之间复用 `fieldJob` 字段定义。默认 30 秒，按调用方、环境、租户、账号和凭据隔离，最多保留 32 个调用方。`XSY_TICKET_METADATA_TTL_MS` 可设为 0 关闭，最大 300000 毫秒。`tickets_capabilities` 传 `{"refresh":true}` 会清除当前调用方的条目。业务记录、工作流权限、写入准备和执行、操作回查均不使用跨请求缓存。
 
 `tickets_execute` 需要 `XSY_TICKET_WRITES=1` 和至少 32 字节的 `XSY_TICKET_APPROVAL_SECRET`。`tickets_operation_review` 需要相同的密钥和独立的人工核对授权。可信宿主还需实现用户确认和签名流程，详见[宿主确认协议](tickets/README.md#mcp宿主确认)。
 
@@ -125,7 +129,9 @@ xsy-mcp-http
 
 NeoCRM 适配器支持文件和有效期检查时，已核验会话最多复用 30 秒。每次读取都会检查文件权限、版本与有效期。`FORBIDDEN` 表示权限拒绝，`AUTH_REQUIRED` 表示需要登录，`NETWORK_ERROR` 和 `REQUEST_TIMEOUT` 表示连接失败或超时，`AUTH_SCOPE_CHANGED` 表示身份或环境变化。认证上下文首次创建失败后，后续调用可以自动重试初始化。
 
-`GET /metrics` 使用与 `/health` 相同的令牌认证。独立客户端还需在 `tools` 中包含 `metrics`。每个工具按最近 256 次调用计算 P50/P95，并累计请求次数、排队时间、上游耗时、限流、重试、页数和行数。`rejected` 统计入口繁忙拒绝，`errors` 按有限错误码统计，`failures` 包括结果编码、响应超限和入口拒绝。`authChecks`、`authCacheHits`、`authMs` 记录 NeoCRM 认证读取，`upstreamMs` 记录业务传输，`serializationMs` 和 `responseBytes` 记录结果编码耗时和成功返回的字节数。合并月报的实际请求计入 `sales_monthly_summary.upstream`。未决工单只统计本进程观察到的最近状态及持续时间，最多 1 万项。独立客户端默认记录调用审计，共用令牌可设置 `XSY_MCP_AUDIT=1` 开启。
+`GET /metrics` 使用与 `/health` 相同的令牌认证。独立客户端还需在 `tools` 中包含 `metrics`。`global` 和 `tools[工具名]` 按最近 256 次已结束调用计算 `p50Ms`、`p95Ms`、`p99Ms`，含失败及结果编码耗时。`sampleCount` 为当前窗口实际样本数，`calls` 为进程累计开始次数。`global` 排除就绪探测和嵌套请求，小样本的 P99 可能就是最慢一次。
+
+各工具累计请求次数、排队时间、上游耗时、限流、重试、页数和行数。`metadataHits`、`metadataMisses`、`metadataJoined` 分别记录字段定义命中、发起加载、加入在途加载的次数。`rejected` 统计入口繁忙拒绝，`errors` 按有限错误码统计，`failures` 包括结果编码、响应超限和入口拒绝。`authChecks`、`authCacheHits`、`authMs` 记录 NeoCRM 认证读取，`upstreamMs` 记录业务传输，`serializationMs` 和 `responseBytes` 记录结果编码耗时和成功返回的字节数。合并月报的实际请求计入 `sales_monthly_summary.upstream`。未决工单只统计本进程观察到的最近状态及持续时间，最多 1 万项。独立客户端默认记录调用审计，共用令牌可设置 `XSY_MCP_AUDIT=1` 开启。
 
 | 设置 | 默认值 | 用途 |
 | --- | ---: | --- |

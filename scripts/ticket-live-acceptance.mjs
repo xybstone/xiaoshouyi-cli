@@ -1,5 +1,5 @@
 // Repeatable real-CRM acceptance orchestration. No credentials are imported or
-// copied here; all CRM work uses the existing CLI and its operation ledger.
+// copied here; both transports use the existing service and operation ledger.
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync,
@@ -169,12 +169,90 @@ function defaultInvoke(args) {
   return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", processError: !!result.error || !!result.signal };
 }
 
+// The runner has only four operations. Keep the transport adapters here so
+// both paths enforce exactly the same target, checkpoint and recovery rules.
+function cliArgs(tool, args, reference) {
+  switch (tool) {
+    case "tickets_get": return ["--fields", args.fields.join(","), "ticket", "get", args.id];
+    case "tickets_operation_get": return ["ticket", "operation", args.operationId, ...(args.reconcile ? ["--reconcile"] : [])];
+    case "tickets_prepare": return ["ticket", "prepare", args.action, ...(args.id ? ["--id", args.id] : []), "--data", JSON.stringify(args.input), "--ttl", String(args.ttlSeconds)];
+    case "tickets_execute": return ["ticket", "execute", args.planId, "--confirm", args.fingerprint, "--confirmation-reference", reference];
+    default: fail("UNKNOWN_RUNNER_TOOL");
+  }
+}
+async function localClient() {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+  const client = new Client({ name: "xsy-ticket-acceptance", version: "1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath, args: [path.join(ROOT, "dist/mcp-server.js")],
+    cwd: ROOT, env: { ...process.env }, stderr: "ignore", maxBufferSize: 4 * 1024 * 1024,
+  });
+  try { await client.connect(transport); }
+  catch (error) { await transport.close(); throw error; }
+  return client;
+}
+async function invokeMcp(client, tool, args) {
+  const response = await client.callTool({ name: tool, arguments: args });
+  const text = response.content?.[0]?.text;
+  if (typeof text !== "string" || Buffer.byteLength(text) > 4 * 1024 * 1024) fail("INVALID_MCP_RESPONSE");
+  const value = JSON.parse(text);
+  // Never persist the request, signed approval or echoed error details.
+  if (response.isError || value.status === "blocked") {
+    const errorCode = code(value.code, "MCP_TOOL_FAILED");
+    // A handler error after dispatch can mean that only the response was
+    // lost. Only explicit pre-dispatch failures allow another preparation.
+    if (tool === "tickets_execute" && !["CONFIRMATION_REQUIRED", "CONFIRMATION_MISMATCH", "PLAN_STALE", "PLAN_EXPIRED",
+      "WRITES_DISABLED", "UNSUPPORTED", "ACTION_NOT_ALLOWED"].includes(errorCode)) fail("MCP_EXECUTION_UNCERTAIN");
+    return { status: 1, stderr: JSON.stringify({ status: "blocked", code: errorCode }) };
+  }
+  if (tool === "tickets_execute" && !value.state) fail("INVALID_MCP_RESPONSE");
+  return { status: 0, stdout: JSON.stringify({ code: 200, result: value }) };
+}
+
+/** A trusted host can keep this object open across individual approvals. */
+export function createMcpAcceptanceSession(dependencies = {}) {
+  if (dependencies.invoke) fail("CLI_INVOKER_WITH_MCP");
+  let connection, busy = false, closed = false;
+  return {
+    async run(options) {
+      if (closed || busy) fail(closed ? "SESSION_CLOSED" : "SESSION_BUSY");
+      busy = true;
+      try {
+        return await runInternal(options, dependencies, async (tool, args) => {
+          connection ??= (dependencies.connect ?? localClient)();
+          return invokeMcp(await connection, tool, args);
+        });
+      } finally { busy = false; }
+    },
+    async close() {
+      if (busy) fail("SESSION_BUSY");
+      if (closed) return;
+      closed = true;
+      if (connection) {
+        // A failed handshake has already closed its transport.
+        const client = await Promise.resolve(connection).catch(() => undefined);
+        await client?.close();
+      }
+    },
+  };
+}
+
 export async function runAcceptance(options, dependencies = {}) {
+  if (!options.mcpStdio && (dependencies.connect || options.approval)) fail("MCP_INPUT_WITH_CLI");
+  if (!options.mcpStdio) return runInternal(options, dependencies);
+  const session = createMcpAcceptanceSession(dependencies);
+  try { return await session.run(options); }
+  finally { await session.close(); }
+}
+
+async function runInternal(options, dependencies, mcp) {
   const mode = options.mode ?? "dry-run";
   if (!MODES.has(mode) || !options.output) fail("INVALID_OPTIONS");
   if (options.adoptCreateOperation && !UUID.test(options.adoptCreateOperation)) fail("INVALID_ADOPTION_OPERATION");
   const manifest = validateManifest(options.manifest), hash = digest(manifest), directory = privateDirectory(options.output);
-  const evidenceKind = dependencies.invoke ? "synthetic" : "live";
+  const evidenceKind = dependencies.invoke || dependencies.connect ? "synthetic" : "live";
+  const transport = mcp ? "mcp-stdio" : "cli";
   const invoke = dependencies.invoke ?? defaultInvoke;
   const checkpointFile = path.join(directory, "checkpoint.json"), summaryFile = path.join(directory, "summary.json");
   const lockFile = path.join(directory, "runner.lock");
@@ -192,11 +270,15 @@ export async function runAcceptance(options, dependencies = {}) {
       steps: manifest.steps.map((step) => ({ key: step.key, action: step.action, outcome: "not_run" })),
     };
     if (checkpoint.manifestHash !== hash || checkpoint.ticketName !== manifest.steps[0].input.name || checkpoint.evidenceKind !== evidenceKind || checkpoint.steps.length !== manifest.steps.length || checkpoint.steps.some((step, index) => step.key !== manifest.steps[index].key || step.action !== manifest.steps[index].action)) fail("CHECKPOINT_SCOPE_MISMATCH");
+    if (mode !== "dry-run") {
+      if (checkpoint.transport && checkpoint.transport !== transport) fail("CHECKPOINT_TRANSPORT_MISMATCH");
+      checkpoint.transport = transport;
+    }
     let usedConfirmation = false, calls = 0, rawBytes = 0;
     const persist = () => saveJson(checkpointFile, checkpoint);
-    const command = async (args, purpose) => {
+    const command = async (tool, args, purpose) => {
       let result;
-      try { result = await invoke(args); }
+      try { result = mcp ? await mcp(tool, args) : await invoke(cliArgs(tool, args, options.confirmationReference)); }
       catch { result = { status: null, stdout: "", stderr: "", processError: true }; }
       result = { ...result, stdout: String(result.stdout ?? ""), stderr: String(result.stderr ?? "") };
       const base = `${String(++calls).padStart(3, "0")}-${purpose}-${randomUUID()}`;
@@ -228,7 +310,7 @@ export async function runAcceptance(options, dependencies = {}) {
     };
     const checkAcceptance = async (step, definition) => {
       if (!step.serverVerified || !definition.expected || !checkpoint.ticketId) return;
-      const checked = await command(["--fields", READ_FIELDS.join(","), "ticket", "get", id(checkpoint.ticketId)], `${definition.key}-readback`);
+      const checked = await command("tickets_get", { id: id(checkpoint.ticketId), fields: READ_FIELDS }, `${definition.key}-readback`);
       const parsed = unwrap(checked), row = record(parsed.value);
       let matches = false;
       try {
@@ -241,7 +323,7 @@ export async function runAcceptance(options, dependencies = {}) {
     };
     const readTarget = async (action) => {
       if (!checkpoint.ticketId || !checkpoint.creationOperationId || checkpoint.steps[0].resultId !== checkpoint.ticketId || !TERMINAL.has(checkpoint.steps[0].outcome)) fail("FRESH_CREATE_REQUIRED");
-      const result = await command(["--fields", READ_FIELDS.join(","), "ticket", "get", id(checkpoint.ticketId)], "target-guard");
+      const result = await command("tickets_get", { id: id(checkpoint.ticketId), fields: READ_FIELDS }, "target-guard");
       const parsed = unwrap(result), row = record(parsed.value);
       if (!parsed.ok || result.status !== 0 || id(row.id) !== checkpoint.ticketId || row.name !== checkpoint.ticketName || !row.name.startsWith(TEST_MARKER + " ")) fail("TEST_TARGET_SCOPE_MISMATCH");
       if (!["string", "number"].includes(typeof row.status) || (row.customItem62__c != null && !["string", "number"].includes(typeof row.customItem62__c))) fail("UNVERIFIED_TARGET_STATE");
@@ -264,7 +346,7 @@ export async function runAcceptance(options, dependencies = {}) {
         if (checkpoint.steps.some((step) => step.planId || step.outcome !== "not_run")) fail("ADOPTION_SCOPE_MISMATCH");
         // CLI operation reads validate the current authentication/context using
         // the existing domain service, rather than trusting a copied ledger.
-        const operation = verifyCreationSummary(await command(["ticket", "operation", operationId], "adopt-create"), operationId);
+        const operation = verifyCreationSummary(await command("tickets_operation_get", { operationId }, "adopt-create"), operationId);
         const stateDirectory = process.env.XSY_TICKET_STATE_DIR || path.join(os.homedir(), ".config", "xiaoshouyi-cli", "tickets", "operations");
         if (!existsSync(stateDirectory) || !lstatSync(stateDirectory).isDirectory() || lstatSync(stateDirectory).isSymbolicLink() || (lstatSync(stateDirectory).mode & 0o077)) fail("UNSAFE_ADOPTION_LEDGER");
         const file = path.join(stateDirectory, `${operationId}.json`);
@@ -281,13 +363,13 @@ export async function runAcceptance(options, dependencies = {}) {
         try { await readTarget("adopt"); }
         catch (error) { checkpoint.ticketId = null; checkpoint.creationOperationId = null;
           first.outcome = "blocked"; first.code = "ADOPTION_TARGET_PROTECTED"; throw error; }
-        checkpoint.adoptedCreate = { operationId, fingerprint, contextVerifiedBy: "CLI ticket operation" };
+        checkpoint.adoptedCreate = { operationId, fingerprint, contextVerifiedBy: mcp ? "MCP tickets_operation_get" : "CLI ticket operation" };
         persist();
         if (manifest.steps[0].expected) { first.outcome = "pending_verification"; persist(); await checkAcceptance(first, manifest.steps[0]); }
       }
     }
     if (mode !== "dry-run" && checkpoint.creationOperationId && checkpoint.ticketId) {
-      verifyCreationSummary(await command(["ticket", "operation", checkpoint.creationOperationId], "creation-provenance"),
+      verifyCreationSummary(await command("tickets_operation_get", { operationId: checkpoint.creationOperationId }, "creation-provenance"),
         checkpoint.creationOperationId, checkpoint.steps[0].fingerprint, checkpoint.ticketId);
     }
     if (mode === "dry-run") {
@@ -295,7 +377,7 @@ export async function runAcceptance(options, dependencies = {}) {
     } else if (mode === "reconcile") {
       for (const [index, step] of checkpoint.steps.entries()) {
         if (!step.planId || TERMINAL.has(step.outcome) || ["awaiting_approval", "prepared", "unverified", "blocked", "rejected"].includes(step.outcome)) continue;
-        applyResult(step, await command(["ticket", "operation", step.planId, "--reconcile"], "reconcile"));
+        applyResult(step, await command("tickets_operation_get", { operationId: step.planId, reconcile: true }, "reconcile"));
         await checkAcceptance(step, manifest.steps[index]);
         if (!TERMINAL.has(step.outcome)) break;
       }
@@ -306,21 +388,23 @@ export async function runAcceptance(options, dependencies = {}) {
         if (TERMINAL.has(step.outcome)) continue;
         if (["executing", "outcome_unknown", "pending_verification"].includes(step.outcome)) {
           if (!step.planId) fail("MISSING_OPERATION_ID");
-          applyResult(step, await command(["ticket", "operation", step.planId, "--reconcile"], "resume-reconcile"));
+          applyResult(step, await command("tickets_operation_get", { operationId: step.planId, reconcile: true }, "resume-reconcile"));
           await checkAcceptance(step, definition);
           if (!TERMINAL.has(step.outcome)) break;
           if (options.confirm === step.fingerprint) usedConfirmation = true;
           continue;
         }
         if (["rejected", "failed"].includes(step.outcome)) break;
-        if (index > 0) await readTarget(definition.action);
         const stalePlan = ["PLAN_STALE", "PLAN_EXPIRED"].includes(step.code);
         const preparedReusable = step.planId && !stalePlan && ["prepared", "awaiting_approval"].includes(step.outcome) && (mode !== "prepare" || Date.parse(step.expiresAt) > Date.now());
+        // Reusing a plan performs no remote preparation. In that case only
+        // check the target immediately before execute, not twice in a row.
+        const executing = mode === "execute" && options.confirm && !usedConfirmation;
+        if (index > 0 && !(preparedReusable && executing)) await readTarget(definition.action);
         if (!preparedReusable) {
-          const args = ["ticket", "prepare", definition.action];
-          if (index > 0) args.push("--id", id(checkpoint.ticketId));
-          args.push("--data", JSON.stringify(resolveBindings(definition.input, checkpoint)), "--ttl", "300");
-          const result = await command(args, `${definition.key}-prepare`), parsed = unwrap(result), prepared = record(parsed.value), plan = record(prepared.plan);
+          const args = { action: definition.action, ...(index > 0 ? { id: id(checkpoint.ticketId) } : {}),
+            input: resolveBindings(definition.input, checkpoint), ttlSeconds: 300 };
+          const result = await command("tickets_prepare", args, `${definition.key}-prepare`), parsed = unwrap(result), prepared = record(parsed.value), plan = record(prepared.plan);
           if (!parsed.ok || result.status !== 0 || prepared.status !== "ready") {
             const classified = classifyResult(result, evidenceKind);
             step.outcome = result.processError ? "blocked" : classified.outcome;
@@ -339,9 +423,11 @@ export async function runAcceptance(options, dependencies = {}) {
         } else { clearPreparedDiagnostics(step); persist(); }
         if (mode === "prepare" || !options.confirm || usedConfirmation) break;
         if (options.confirm !== step.fingerprint || typeof options.confirmationReference !== "string" || !options.confirmationReference.trim()) fail("CONFIRMATION_MISMATCH");
+        if (mcp && (typeof options.approval !== "string" || !options.approval || options.approval.length > 16000)) fail("HOST_APPROVAL_REQUIRED");
         if (index > 0) await readTarget(definition.action);
         step.outcome = "executing"; persist(); usedConfirmation = true;
-        const result = await command(["ticket", "execute", step.planId, "--confirm", options.confirm, "--confirmation-reference", options.confirmationReference], `${definition.key}-execute`);
+        const result = await command("tickets_execute", { planId: step.planId, fingerprint: options.confirm,
+          ...(mcp ? { approval: options.approval } : {}) }, `${definition.key}-execute`);
         applyResult(step, result);
         await checkAcceptance(step, definition);
         if (!TERMINAL.has(step.outcome)) break;
@@ -355,7 +441,7 @@ export async function runAcceptance(options, dependencies = {}) {
       acceptanceScope: { object: "fieldJob", actions: manifest.steps.map((step) => step.action),
         coverage: "Only this manifest, derived test target and current identity; unconfigured side effects and other business types remain unverified." },
       ticketId: checkpoint.ticketId, creationOperationId: checkpoint.creationOperationId,
-      cliCalls: calls, rawOutputBytes: rawBytes, traversal: false,
+      transport, cliCalls: mcp ? 0 : calls, mcpCalls: mcp ? calls : 0, rawOutputBytes: rawBytes, traversal: false,
       steps: checkpoint.steps, pendingStep: pending?.key,
       coverage: LIVE_COVERAGE, retention: "Private test evidence; eligible for cleanup after acceptance.",
       note: "A local/synthetic test is never reported as live acceptance. A passing subset is not full lifecycle acceptance. Unknown writes are only reconciled, never replayed."
@@ -380,6 +466,7 @@ export function parseArgs(args) {
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (["--help", "--coverage"].includes(arg)) { options[arg.slice(2)] = true; continue; }
+    if (arg === "--mcp-stdio") { options.mcpStdio = true; continue; }
     if (["--dry-run", "--prepare", "--execute", "--reconcile", "--read-only"].includes(arg)) {
       if (selectedMode) fail("CONFLICTING_MODES"); selectedMode = true;
       options.mode = arg === "--read-only" ? "reconcile" : arg.slice(2); continue;
@@ -393,17 +480,27 @@ export function parseArgs(args) {
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
+    console.log("Optional --mcp-stdio uses a single local MCP process per invocation. For --execute, also pipe one host-signed approval on stdin. Hosts can reuse createMcpAcceptanceSession() across approvals.");
     console.log("Usage: node scripts/ticket-live-acceptance.mjs --manifest <private.json> --output <private-directory> [--dry-run|--prepare|--reconcile|--execute --confirm <CLI-plan-fingerprint> --confirmation-reference <existing-authorization>] [--adopt-create-operation <verified-create-UUID>]\nDefault: dry-run, zero CLI/CRM calls. A suite starts with create and derives every target ID from that operation. Adoption only accepts a current-context verified create ledger whose complete input and test title match; arbitrary existing record IDs and closed targets are rejected. --execute also requires XSY_TICKET_WRITES=1. A stale runner.lock must be reviewed before manual cleanup; it is never automatically reclaimed. --coverage prints the live/offline evidence matrix.");
     return;
   }
   if (options.coverage) { console.log(JSON.stringify(LIVE_COVERAGE, null, 2)); return; }
   if (!options.manifestFile) fail("MANIFEST_REQUIRED");
   options.manifest = readJson(path.resolve(options.manifestFile));
+  if (options.mcpStdio && options.mode === "execute") {
+    if (process.stdin.isTTY) fail("HOST_APPROVAL_REQUIRED");
+    let approval = "";
+    for await (const chunk of process.stdin) {
+      approval += chunk.toString("utf8");
+      if (approval.length > 16002) fail("INVALID_HOST_APPROVAL");
+    }
+    options.approval = approval.trim();
+  }
   const summary = await runAcceptance(options);
   const pending = summary.steps.find((step) => !TERMINAL.has(step.outcome));
   console.log(JSON.stringify({ mode: summary.mode, evidenceKind: summary.evidenceKind,
     complete: summary.complete, liveAcceptancePassed: summary.liveAcceptancePassed,
-    summaryPath: summary.summaryPath, cliCalls: summary.cliCalls, rawOutputBytes: summary.rawOutputBytes,
+    summaryPath: summary.summaryPath, transport: summary.transport, cliCalls: summary.cliCalls, mcpCalls: summary.mcpCalls, rawOutputBytes: summary.rawOutputBytes,
     pending: pending ? { key: pending.key, outcome: pending.outcome, code: pending.code,
       planId: pending.planId, fingerprint: pending.fingerprint, planArtifact: pending.planArtifact } : undefined }));
   if (summary.mode !== "dry-run" && !summary.complete) process.exitCode = 2;

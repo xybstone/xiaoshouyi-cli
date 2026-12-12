@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { getApiClient, resetApiClient } from "../../../src/api/client.js";
 import { CrmTicketBackend } from "../../../src/tickets/backend.js";
+import { withTicketReadCache } from "../../../src/tickets/metadata-cache.js";
+import { fieldJobPermissionRequest } from "../../../src/tickets/fieldjob-workflow.js";
 import { ContractRegistry } from "../../../src/tickets/contracts.js";
 import { bindFile } from "../../../src/tickets/actions.js";
 import { KNOWN_FIELDS, type TicketPlan } from "../../../src/tickets/types.js";
@@ -149,6 +151,53 @@ afterEach(() => {
   for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 describe("生产适配器的合成传输契约", () => {
+  it("同一 MCP 调用方跨实例复用字段，按调用方和令牌隔离，写入及回查重新读取", async () => {
+    const get = (actor: string) => withTicketReadCache(actor, "tickets_get", {}, () => new CrmTicketBackend(registry()).get("1"));
+    mocks.describe.mockClear(); mocks.query.mockClear();
+    await get("reader");
+    await get("reader");
+    expect(mocks.describe).toHaveBeenCalledTimes(1);
+    expect(mocks.query).toHaveBeenCalledTimes(2);
+    await get("another");
+    mocks.token.mockResolvedValue("rotated");
+    await get("reader");
+    expect(mocks.describe).toHaveBeenCalledTimes(3);
+    for (const tool of ["tickets_prepare", "tickets_execute", "tickets_operation_get", "tickets_capabilities"]) {
+      const meta = await withTicketReadCache("reader", tool, { refresh: true }, () => new CrmTicketBackend(registry()).metadata());
+      expect(meta.flags.disabled).toBe(true);
+    }
+    await get("reader");
+    expect(mocks.describe).toHaveBeenCalledTimes(8);
+  });
+  it("字段读取时更换凭据不发布缓存，字段拒绝后下次重新读取", async () => {
+    const backend = new CrmTicketBackend(registry());
+    const get = () => withTicketReadCache("rotation", "tickets_search", {}, () => backend.get("1"));
+    mocks.describe.mockClear(); mocks.query.mockClear();
+    mocks.token.mockResolvedValueOnce("before-rotation");
+    await expect(get()).rejects.toMatchObject({ code: "CONTEXT_MISMATCH" });
+    expect(mocks.query).not.toHaveBeenCalled();
+    await get();
+    mocks.query.mockResolvedValueOnce({ code: 403 });
+    await expect(get()).rejects.toThrow();
+    await get();
+    expect(mocks.describe).toHaveBeenCalledTimes(3);
+  });
+  it("同一快照内的原生工作流权限表只读一次，下一轮重新探测", async () => {
+    const r = registry(), backend = new CrmTicketBackend(r);
+    const contract = r.get("close");
+    const probe = { ...contract.probe!, request: fieldJobPermissionRequest() };
+    const allowed = { ...contract, probe };
+    const denied = { ...contract, probe: { ...probe, permissionPath: "data.denied" } };
+    const send = vi.fn(async (config) => ({ config, status: 200, statusText: "OK", headers: {},
+      data: { code: 200, data: { permission: true, allowed: true, denied: false } } }));
+    getApiClient().defaults.adapter = send;
+    const inspect = () => backend.withReadScope(() => backend.withInspectionRecord("1", [allowed, denied], async () =>
+      Promise.all([backend.inspect(allowed, "1", {}), backend.inspect(denied, "1", {})])));
+    expect((await inspect()).map((item) => item.permission)).toEqual(["allowed", "denied"]);
+    expect(send).toHaveBeenCalledTimes(1);
+    await inspect();
+    expect(send).toHaveBeenCalledTimes(2);
+  });
   it("同一次读取合并并发元数据请求，业务记录仍每次重新查询", async () => {
     const backend = new CrmTicketBackend(registry());
     mocks.describe.mockClear(); mocks.query.mockClear();

@@ -5,6 +5,7 @@ import {
   operationSummary,
 } from "../services/ticket.service.js";
 import {
+  batchGetSchema,
   fail,
   fieldSchema,
   idSchema,
@@ -17,6 +18,7 @@ import type { OperationReview } from "./types.js";
 
 const schemas = {
   tickets_search: searchSchema,
+  tickets_batch_get: batchGetSchema,
   tickets_reference_resolve: referenceInputSchema,
   tickets_get: z
     .object({
@@ -74,6 +76,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
   tickets_reference_resolve:
     "按已核验对象/读取协议解析客户、处理人、派工池、部门、业务类型或资产；同名返回候选并阻止自动选择。",
   tickets_get: "读取 fieldJob 工单详情。客户资料按当前账号权限读取。",
+  tickets_batch_get: "按 1 至 100 个 ID 批量读取工单，可预取关联客户名称。按首次出现顺序返回，缺失或不可见的 ID 归入 unavailableIds。",
   tickets_capabilities:
     "查询工单动作契约、权限与当前允许动作。默认离线报告未核验边界；refresh 才读取元数据。",
   tickets_workflow:
@@ -110,6 +113,7 @@ export function ticketToolDefinitions() {
         "tickets_search",
         "tickets_reference_resolve",
         "tickets_get",
+        "tickets_batch_get",
         "tickets_capabilities",
         "tickets_workflow",
         "tickets_service_report_preflight",
@@ -197,6 +201,8 @@ export async function callTicketTool(
   switch (name) {
     case "tickets_search":
       return service.search(parseInput(schemas.tickets_search, raw));
+    case "tickets_batch_get":
+      return service.batchGet(parseInput(schemas.tickets_batch_get, raw));
     case "tickets_reference_resolve":
       return service.resolveReference(parseInput(schemas.tickets_reference_resolve, raw));
     case "tickets_get": {

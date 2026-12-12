@@ -181,6 +181,18 @@ export function registerTicketCommands(parent: Command): void {
       ),
     );
   ticket
+    .command("batch-get")
+    .description("按 ID 批量读取工单，去重后按传入顺序返回，缺失或不可见的 ID 单独列出")
+    .argument("<ids>", "1 至 100 个工单 ID，以逗号分隔")
+    .option("--include-context", "按工单关联批量读取客户名称")
+    .action(async (ids: string, _local, command: Command) =>
+      run(command, () => ticketService(command).batchGet({
+        ids: ids.split(",").map((id) => id.trim()),
+        fields: fields(opts(command).fields),
+        includeContext: opts(command).includeContext === true,
+      })),
+    );
+  ticket
     .command("capabilities")
     .description("默认离线报告；指定 ID 时核验记录读取与已登记动作")
     .argument("[id]")

@@ -384,9 +384,12 @@ export class ContractRegistry {
   readonly config: TicketConfig;
   constructor(
     raw: unknown = { version: 1 },
-    options: { allowSynthetic?: boolean } = {},
+    options: { allowSynthetic?: boolean; includeBuiltinCreate?: boolean } = {},
   ) {
     this.config = parseInput(configSchema, raw);
+    // Parse each action once. An explicit create contract can also disable the built-in.
+    if (options.includeBuiltinCreate && !this.config.actions.some((item) => item.action === "create"))
+      this.config.actions.push(parseInput(contractSchema, FIELDJOB_CREATE));
     if (
       this.config.identity &&
       (this.config.identity.api.request.host !== "api" ||
@@ -593,11 +596,7 @@ export class ContractRegistry {
   static load(file = process.env.XSY_TICKET_CONTRACTS): ContractRegistry {
     if (!file) return new ContractRegistry({ version: 1, actions: [FIELDJOB_CREATE] });
     try {
-      const config = parseInput(configSchema, JSON.parse(readFileSync(file, "utf8")));
-      // A configured create entry can deliberately disable/replace the builtin.
-      if (!config.actions.some((action) => action.action === "create"))
-        config.actions.push(FIELDJOB_CREATE);
-      return new ContractRegistry(config);
+      return new ContractRegistry(JSON.parse(readFileSync(file, "utf8")), { includeBuiltinCreate: true });
     } catch (error) {
       if (error instanceof Error && error.name === "TicketError") throw error;
       fail("INVALID_CONTRACT", "无法读取工单契约文件");

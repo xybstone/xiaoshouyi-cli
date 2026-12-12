@@ -152,7 +152,7 @@ try {
   const tools = byId.get(2).result.tools;
   assert(tools.some((t) => t.name === "sales_order_detail"));
   assert(tools.some((t) => t.name === "tickets_search"));
-  for (const name of ["tickets_workflow", "tickets_service_report_preflight", "tickets_attachment_download_uploaded"])
+  for (const name of ["tickets_batch_get", "tickets_workflow", "tickets_service_report_preflight", "tickets_attachment_download_uploaded"])
     assert(tools.some((tool) => tool.name === name));
   assert(!tools.some((t) => t.name === "tickets_execute"));
   assert.equal(

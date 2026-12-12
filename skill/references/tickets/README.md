@@ -2,6 +2,16 @@
 
 代码接入日期：2026-11-24。主对象为 fieldJob；serviceCase 不作为别名。CLI/MCP 共用查询、能力判断、prepare/execute 和私有操作账本。
 
+## 批量读取
+
+```sh
+xsy --fields id,status,priority ticket batch-get "$TICKET_ID,$OTHER_TICKET_ID" --include-context
+```
+
+MCP 可调用 `tickets_batch_get`，例如 `{"ids":["101","102"],"fields":["id","status"],"includeContext":true}`。一次传入 1 至 100 个 ID 字符串，按首次出现顺序去重。`totalSize` 为去重后的请求数，`count` 为实际返回数。`records` 与 `returnedIds` 一一对应，`unavailableIds` 合并列出不存在或当前不可见的工单。主表被拒绝、分页计数不一致或出现未请求的 ID 时整批失败。
+
+`--include-context` 会按客户 ID 去重，按需批量读取客户名称。`contextById[工单ID].account.coverage` 为 `verified` 时可读 `records`。`not_linked` 表示明确无关联，`unavailable` 表示未读取到名称，`unverified` 表示无法确认关联或当前契约不支持批量读取。资产和需要专用协议的关联请用单条 `ticket get --include-context` 核对。
+
 ## 实际交付与核验边界
 
 已实现结构化查询、详情、按需客户上下文、能力报告、时间线适配、动作执行框架、文件传输适配及 CLI/MCP。认证、HTTP、对象查询、输出和测试框架沿用现有模块。
@@ -102,7 +112,7 @@ node scripts/with-neocrm-session.mjs /work/project/neocrm-cli-test \
 node scripts/with-neocrm-session.mjs /work/project/neocrm-cli-test --mcp
 ```
 
-该快速入口仅允许 search/get/capabilities/timeline/resolve 及 MCP，强制关闭工单写入并清空契约选择；其 --mcp 通过同一 provider 持续供给会话。需要自己的引用/read/动作契约时用原生 CLI/MCP。代理 CLI 的枚举标签数组与 REST 的数值须经元数据对应，不应直接比较 JSON 形状。代理调用的原始输出仍需按原 CLI 规则保存在批准的私有结果目录。
+该快速入口仅允许 search/get/batch-get/capabilities/timeline/resolve 及 MCP，强制关闭工单写入并清空契约选择。其 --mcp 通过同一 provider 持续供给会话。需要自己的引用/read/动作契约时用原生 CLI/MCP。代理 CLI 的枚举标签数组与 REST 的数值须经元数据对应，不应直接比较 JSON 形状。代理调用的原始输出仍需按原 CLI 规则保存在批准的私有结果目录。
 
 ```sh
 xsy --format raw ticket contract-schema > /tmp/fieldjob-contract.schema.json

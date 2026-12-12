@@ -88,6 +88,13 @@ export const searchSchema = z
   })
   .strict();
 export type SearchInput = z.input<typeof searchSchema>;
+export const batchIdSchema = idSchema.max(40);
+export const batchGetSchema = z.strictObject({
+  ids: z.array(batchIdSchema).min(1).max(100),
+  fields: searchSchema.shape.fields,
+  includeContext: z.boolean().default(false),
+});
+export type BatchGetInput = z.input<typeof batchGetSchema>;
 export const prepareSchema = z
   .object({
     action: actionSchema,

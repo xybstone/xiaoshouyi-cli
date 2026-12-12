@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { buildListQuery, escapeSql } from "../utils/index.js";
 import { TicketActions, type Confirmation } from "../tickets/actions.js";
 import { CrmTicketBackend } from "../tickets/backend.js";
+import { batchGetTickets } from "../tickets/batch.js";
 import { ContractRegistry } from "../tickets/contracts.js";
 import { OperationStore } from "../tickets/operation-store.js";
 import { mapTicketReads, supportsRead, withFreshReads, withInspectionRecord } from "../tickets/read-scope.js";
@@ -40,6 +41,7 @@ import {
   searchSchema,
   type RecordData,
   type SearchInput,
+  type BatchGetInput,
   type TicketBackend,
   type TicketOperation,
   type OperationReview,
@@ -183,6 +185,9 @@ export class TicketService {
       consistency: "best_effort",
       scope: "当前账号可见范围",
     };
+  }
+  async batchGet(input: BatchGetInput) {
+    return withFreshReads(this.backend, () => batchGetTickets(this.references, input));
   }
   async get(id: string, fields?: string[], includeContext = false) {
     return withFreshReads(this.backend, () => this.getInScope(id, fields, includeContext));
@@ -405,8 +410,9 @@ export class TicketService {
         fail("VALIDATION_FAILED", `引用解析不能覆盖已提供字段: ${binding.field}`);
       seen.add(binding.field);
     }
-    for (const binding of references) {
-      const result = await this.references.resolve(binding.reference);
+    const resolved = await mapTicketReads(references, ({ reference }) => this.references.resolve(reference));
+    for (const [index, binding] of references.entries()) {
+      const result = resolved[index];
       if (result.status !== "resolved")
         return { status: "blocked" as const, code: result.code!, action: args.action, reason: result.reason!, reference: result };
       if (!result.id) fail("INVALID_RESPONSE", "引用解析没有返回 ID");

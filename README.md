@@ -75,6 +75,7 @@ xsy account list --size 5 --fields id,accountName --format table
 ```sh
 xsy ticket search --size 10
 xsy ticket get "$TICKET_ID" --include-context
+xsy --fields id,status,priority ticket batch-get "$TICKET_ID,$OTHER_TICKET_ID"
 xsy ticket capabilities "$TICKET_ID" --refresh
 xsy ticket workflow "$TICKET_ID" --include-submit-chooser
 ```
@@ -83,7 +84,7 @@ xsy ticket workflow "$TICKET_ID" --include-submit-chooser
 
 **提交结果不确定时，请先回查原操作**，运行 `xsy ticket operation "$OPERATION_ID" --reconcile`。执行退出码 `0` 表示回读通过，`1` 表示拒绝或未落地，`2` 表示结果未知，`3` 表示仍待核验。
 
-[工单创建与执行](skill/references/tickets/README.md#cli-创建) · [契约配置](skill/references/tickets/README.md#契约配置) · [真实验收范围](docs/fieldjob-gap-verification-2026-11-27.md)
+[批量读取](skill/references/tickets/README.md#批量读取) · [工单创建与执行](skill/references/tickets/README.md#cli-创建) · [契约配置](skill/references/tickets/README.md#契约配置) · [复用 MCP 会话验收](docs/ticket-acceptance-session.md) · [真实验收范围](docs/fieldjob-gap-verification-2026-11-27.md)
 
 ## 接入 MCP
 

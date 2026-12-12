@@ -87,6 +87,52 @@ it("uses explicit per-type business and workflow rules and never counts unknown 
   });
   await expect(ticketSummary([rule, rule])).rejects.toThrow(/重复/);
 });
+it("groups indexed ticket tuples with fresh rules and falls back for partially indexed snapshots", async () => {
+  const options = { object: "fieldJob", fields: ["entityType", "status", "customItem62__c"] };
+  rows = [1, 2, 3].map((id) => ({ ...row(id), entityType: "42", status: id === 3 ? null : { value: 9 }, customItem62__c: 4 }));
+  await syncObject(options);
+  const rule = { entityType: "42", status: "9", stage: "4", business: "resolved" };
+  expect(await ticketSummary([rule], true)).toMatchObject({ total: 3, business: { resolved: 2, unknown: 1 } });
+  const db = new DatabaseSync(await warehousePath());
+  try {
+    expect(db.prepare("SELECT count(*) AS n FROM records WHERE lookup IS NOT NULL").get()?.n).toBe(3);
+    db.exec("UPDATE records SET lookup=NULL WHERE id='1'");
+  } finally {
+    db.close();
+  }
+  expect(await ticketSummary([{ ...rule, business: "closed" }])).toMatchObject({ total: 3, business: { closed: 2, unknown: 1 } });
+});
+it("checkpoints unchanged overlap pages without staging rows or losing window counts on restart", async () => {
+  rows = Array.from({ length: 105 }, (_, i) => row(i + 1));
+  await syncObject(selection);
+  const generation = (await warehouseStatus()).snapshots[0].generation;
+  interrupt = true;
+  await expect(syncObject(selection)).rejects.toThrow("interruption");
+  const db = new DatabaseSync(await warehousePath(), { readOnly: true });
+  try {
+    expect(db.prepare("SELECT count(*) AS n FROM pending").get()?.n).toBe(0);
+    expect(db.prepare("SELECT fetched, remaining FROM jobs JOIN job_counts USING(object)").get()).toMatchObject({ fetched: 100, remaining: 5 });
+  } finally {
+    db.close();
+  }
+  interrupt = false;
+  expect(await syncObject(selection)).toMatchObject({ resumed: true, rowsInWindow: 105, rowsChanged: 0 });
+  expect((await warehouseStatus()).snapshots[0]).toMatchObject({ rows: 105, generation });
+  rows[1].amount = "-1.25";
+  rows.push(row(106));
+  expect(await syncObject(selection)).toMatchObject({ rowsInWindow: 106, rowsChanged: 2 });
+  expect((await warehouseStatus()).snapshots[0].rows).toBe(106);
+});
+it("accepts legacy positional writes and ignores counts for a superseded publication", async () => {
+  await syncObject(selection);
+  const db = new DatabaseSync(await warehousePath());
+  try {
+    db.exec(`INSERT INTO jobs VALUES('legacy','[]',0,1,NULL,NULL);
+      DELETE FROM records;
+      INSERT OR REPLACE INTO snapshots SELECT object,projection,watermark,mode,published,'legacy-generation' FROM snapshots;`);
+  } finally { db.close(); }
+  expect((await warehouseStatus()).snapshots[0].rows).toBe(0);
+});
 it("checkpoint restart preserves old rows, merges backdated refunds, and reconciles deletions on a full refresh", async () => {
   expect(await syncObject(selection)).toMatchObject({ mode: "full", rowsInWindow: 1 });
   const file = await warehousePath();

@@ -17,6 +17,9 @@ interface Scope {
   authMs: number;
   authChecks: number;
   authCacheHits: number;
+  metadataHits: number;
+  metadataMisses: number;
+  metadataJoined: number;
   serializationMs: number;
   responseBytes: number;
 }
@@ -32,6 +35,13 @@ export function observeAuth(elapsedMs: number, cacheHit: boolean) {
     scope.authMs += Math.round(elapsedMs);
     if (cacheHit) scope.authCacheHits++;
   }
+}
+export function observeTicketMetadata(kind: "hit" | "miss" | "joined") {
+  const scope = context.getStore();
+  if (!scope) return;
+  if (kind === "hit") scope.metadataHits++;
+  else if (kind === "miss") scope.metadataMisses++;
+  else scope.metadataJoined++;
 }
 export function observeResponse(data: unknown) {
   const scope = context.getStore();
@@ -111,13 +121,38 @@ async function acquire(bulk: boolean, signal?: AbortSignal): Promise<() => void>
   });
 }
 
+const WINDOW_SIZE = 256;
+class LatencyWindow {
+  calls = 0;
+  private readonly samples: number[] = [];
+  private next = 0;
+
+  // Use completion order, independent of how many calls are still running.
+  record(ms: number) {
+    this.samples[this.next] = ms;
+    this.next = (this.next + 1) % WINDOW_SIZE;
+  }
+
+  snapshot() {
+    const sorted = this.samples.slice().sort((a, b) => a - b);
+    const percentile = (ratio: number) => sorted[Math.ceil(sorted.length * ratio) - 1] ?? 0;
+    return {
+      calls: this.calls,
+      sampleCount: sorted.length,
+      windowSize: WINDOW_SIZE,
+      p50Ms: percentile(0.5),
+      p95Ms: percentile(0.95),
+      p99Ms: percentile(0.99),
+    };
+  }
+}
+
 type Aggregate = Omit<Scope, "signal" | "bulk"> & {
-  calls: number;
+  latency: LatencyWindow;
   failures: number;
   cancelled: number;
   rejected: number;
   errors: Record<string, number>;
-  samples: number[];
 };
 function counters() {
   return {
@@ -131,6 +166,9 @@ function counters() {
     authMs: 0,
     authChecks: 0,
     authCacheHits: 0,
+    metadataHits: 0,
+    metadataMisses: 0,
+    metadataJoined: 0,
     serializationMs: 0,
     responseBytes: 0,
   };
@@ -148,6 +186,20 @@ const errorCodes = new Set([
   ...authErrorCodes,
 ]);
 const stats = new Map<string, Aggregate>();
+const globalLatency = new LatencyWindow();
+const counterKeys = Object.keys(counters()) as (keyof ReturnType<typeof counters>)[];
+function toolStats(name: string): Aggregate {
+  // MCP validates tool names against its catalog before dispatch. Keep a hard
+  // bound here too, including calls from internal adapters.
+  const existing = stats.get(name);
+  if (existing) return existing;
+  if (stats.size >= 64 || !/^[a-z][a-z0-9_.-]{0,79}$/.test(name)) name = "other";
+  const entry = stats.get(name) ?? {
+    ...counters(), latency: new LatencyWindow(), failures: 0, cancelled: 0, rejected: 0, errors: {},
+  };
+  stats.set(name, entry);
+  return entry;
+}
 // Count observed operations only. Listing metrics never reads private ledger files.
 const unresolved = new Map<string, { state: string; since: number }>();
 let evictions = 0;
@@ -170,10 +222,8 @@ export function enableMetrics() {
 export function requestMetrics() {
   const tools = Object.fromEntries(
     Array.from(stats, ([name, entry]) => {
-      const { samples, ...other } = entry;
-      const sorted = [...samples].sort((left, right) => left - right);
-      const percentile = (ratio: number) => sorted[Math.ceil(sorted.length * ratio) - 1] ?? 0;
-      return [name, { ...other, p50Ms: percentile(0.5), p95Ms: percentile(0.95) }];
+      const { latency, errors, ...other } = entry;
+      return [name, { ...other, errors: { ...errors }, ...latency.snapshot() }];
     }),
   );
   const { rss, heapUsed } = process.memoryUsage();
@@ -196,6 +246,7 @@ export function requestMetrics() {
     rss,
     heapUsed,
     eventLoopP95Ms: loop.percentile(95) / 1e6,
+    global: globalLatency.snapshot(),
     tools,
     observedOperations: { pending, evictions },
   };
@@ -211,17 +262,12 @@ export async function withBudget<T, R = T>(
 ): Promise<R> {
   const scope: Scope = { ...counters(), signal, bulk };
   const start = performance.now();
-  const entry = stats.get(name) ?? {
-    ...counters(),
-    calls: 0,
-    failures: 0,
-    cancelled: 0,
-    rejected: 0,
-    errors: {} as Record<string, number>,
-    samples: [] as number[],
-  };
-  stats.set(name, entry);
-  entry.calls++;
+  const entry = toolStats(name);
+  entry.latency.calls++;
+  // Readiness probes and nested work (e.g. a shared monthly report) have
+  // their own counters, but are not additional client calls.
+  const topLevel = !context.getStore() && name !== "ready";
+  if (topLevel) globalLatency.calls++;
   let outcome = "ok";
   try {
     if (signal.aborted) throw abortError(signal);
@@ -257,10 +303,9 @@ export async function withBudget<T, R = T>(
     throw failure;
   } finally {
     const elapsedMs = Math.round(performance.now() - start);
-    entry.samples.push(elapsedMs);
-    if (entry.samples.length > 256) entry.samples.shift();
-    for (const key of Object.keys(counters()) as (keyof ReturnType<typeof counters>)[])
-      entry[key] += scope[key];
+    entry.latency.record(elapsedMs);
+    if (topLevel) globalLatency.record(elapsedMs);
+    for (const key of counterKeys) entry[key] += scope[key];
     if (actor && (actor !== "default" || process.env.XSY_MCP_AUDIT === "1"))
       process.stderr.write(
         JSON.stringify({

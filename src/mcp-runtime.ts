@@ -4,6 +4,7 @@ import { AuthError } from "./api/errors.js";
 import { accountScopeHash } from "./auth/scope.js";
 import { callMcpTool, mcpToolDefinitions } from "./mcp-tools.js";
 import { TicketError } from "./tickets/types.js";
+import { withTicketReadCache } from "./tickets/metadata-cache.js";
 
 export interface Caller {
   name: string;
@@ -126,6 +127,7 @@ export async function invokeTool(
       "sales_hci_quote_details",
       "sales_standard_pricebook",
       "tickets_capabilities",
+      "tickets_batch_get",
     ].includes(name);
     return await withBudget(
       name,
@@ -135,7 +137,7 @@ export async function invokeTool(
         const pending =
           name === "sales_monthly_summary"
             ? monthlySummary(args, signal, caller.name)
-            : callMcpToolWithSlot(name, args, bulk);
+            : withTicketReadCache(caller.name, name, args, () => callMcpToolWithSlot(name, args, bulk));
         return mutating ? pending : untilCancelled(pending, signal);
       },
       caller.name,

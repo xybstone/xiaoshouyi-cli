@@ -25,13 +25,19 @@ export async function withInspectionRecord<T>(backend: InspectionBackend, id: st
 /** Bound parallel independent reads, preserving their advertised order. */
 export async function mapTicketReads<I, R>(items: readonly I[], read: (item: I) => Promise<R>): Promise<R[]> {
   let cursor = 0;
+  let stopped = false;
   const results: R[] = [];
   const signal = readSignal();
   const run = async () => {
-    while (cursor < items.length) {
+    while (!stopped && cursor < items.length) {
       if (signal?.aborted) throw abortError(signal);
       const index = cursor++;
-      results[index] = await read(items[index]);
+      try {
+        results[index] = await read(items[index]);
+      } catch (error) {
+        stopped = true;
+        throw error;
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(items.length, 4) }, run));

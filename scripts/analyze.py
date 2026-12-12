@@ -2,7 +2,7 @@ import argparse
 import hashlib
 import os
 import shutil
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 import re
 import sqlite3
@@ -100,6 +100,62 @@ def checksums(parts):
                 digest.update(block)
         hashes.append(digest.hexdigest())
     return hashes
+
+
+# Only derived aggregates are reusable. Always obtain provenance, watermarks and
+# authorization from the current SQLite read transaction, including offline.
+REPORT_FIELDS = ('unlinked', 'scope', 'policy', 'comparison', 'incompleteReasons', 'invalidOrders', 'monthly')
+
+
+def report_key(file, snapshots, required):
+    if (not all(re.fullmatch('[0-9a-f-]{36}', snapshots[name].get('generation') or '') for name in required)
+            or not private(file.parent, True) or not private(file)):
+        return None
+    sources = [[name, snapshots[name]['generation'], snapshots[name].get('projection')] for name in required]
+    # Bump when column extraction, reconciliation or reporting semantics change.
+    return [1, file.parent.name, sources]
+
+
+def read_report(target, key):
+    try:
+        if not private(target) or target.stat().st_size > 1024 * 1024:
+            return None
+        envelope = json.loads(target.read_bytes())
+        text = envelope['payload']
+        if hashlib.sha256(text.encode()).hexdigest() != envelope['sha256']:
+            return None
+        saved = json.loads(text)
+        if saved['key'] != key:
+            return None
+        report = {k: saved['result'][k] for k in REPORT_FIELDS}
+        for month in report['monthly'] or []:
+            month['amount'] = Decimal(month['amount'])
+        return report
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, InvalidOperation):
+        return None
+
+
+def publish_report(file, target, key, result, work):
+    try:
+        aggregates = {name: result[name] for name in REPORT_FIELDS}
+        text = json.dumps({'key': key, 'result': aggregates}, default=str)
+        stage = Path(work) / 'summary.json'
+        stage.write_text(json.dumps({'payload': text, 'sha256': hashlib.sha256(text.encode()).hexdigest()}))
+        stage.chmod(0o600)
+        # Check for newer publications before replacing another reader's cache.
+        latest = sqlite3.connect(file.as_uri() + '?mode=ro', uri=True)
+        try:
+            latest.row_factory = sqlite3.Row
+            states = {row['object']: dict(row) for row in latest.execute('SELECT * FROM snapshots')}
+            names = [name for name in ('order', 'quoteLine', 'orderProduct', 'quote') if name in states]
+            if report_key(file, states, names) != key:
+                return 'temporary'
+            stage.replace(target)
+        finally:
+            latest.close()
+        return 'published'
+    except (OSError, sqlite3.Error):
+        return 'temporary'
 
 
 def load_columns(source, engine, file, work, name, snapshot, offline):
@@ -205,6 +261,14 @@ def analyze(file, bom=None, offline=False):
             result['lines'] = bom_lines(source, snapshots, bom)
             result['componentPricesAllocated'] = False
             return result
+        if 'quote' not in snapshots:
+            result['missingSnapshots'] = ['quote']
+        key = report_key(file, snapshots, required)
+        target = file.parent / 'reconciliation.json'
+        if key:
+            saved = read_report(target, key)
+            if saved is not None:
+                return {**result, **saved, 'reportCache': 'hit', 'cache': dict.fromkeys(required, 'hit')}
         parent = None if offline or not private(file.parent, True) else file.parent
         with tempfile.TemporaryDirectory(prefix='xsy-analysis-', dir=parent) as work, \
                 duckdb.connect(':memory:', config={'threads': 2}) as engine:
@@ -213,8 +277,9 @@ def analyze(file, bom=None, offline=False):
                                for name in required}
             if 'quote' not in snapshots:
                 engine.execute('CREATE TABLE raw_quote(id VARCHAR)')
-                result['missingSnapshots'] = ['quote']
-            return reconcile(engine, result)
+            reconcile(engine, result)
+            result['reportCache'] = publish_report(file, target, key, result, work) if key and not offline else 'temporary'
+            return result
     finally:
         source.close()
 

@@ -24,6 +24,8 @@ import {
   type ResourceQuery,
 } from "./contracts.js";
 import { decodeResponse, normalizeMetadata } from "./metadata.js";
+import { readTicketMetadata } from "./metadata-cache.js";
+import { mapTicketReads } from "./read-scope.js";
 import { recoverByCorrelation } from "./recovery.js";
 import { isStandardCreate, primaryChecks, verifyRelatedRecords, verifyTicketRecord } from "./verification.js";
 import { OperationStore } from "./operation-store.js";
@@ -37,6 +39,7 @@ import {
   readTicketAttachment,
 } from "./fieldjob-attachments.js";
 import {
+  fieldJobPermissionRequest,
   guardFieldJobWorkflowInspection,
   trustedPreprocessingFromOperation,
   validateFieldJobWorkflowSubmission,
@@ -127,6 +130,7 @@ export class CrmTicketBackend implements TicketBackend {
   private readonly metadataReads = new AsyncLocalStorage<Map<string, Promise<TicketMetadata>>>();
   private readonly inspectionRecord = new AsyncLocalStorage<{
     id: string; contextKey: string; credentialKey: string; fields: Set<string>; record: RecordData;
+    workflowPermission?: Promise<unknown>;
   }>();
   constructor(
     readonly registry: ContractRegistry,
@@ -260,7 +264,12 @@ export class CrmTicketBackend implements TicketBackend {
     const key = `${context.key}:${credentialKey}`;
     const cached = reads?.get(key);
     if (cached) return cached;
-    const pending = describeObject("fieldJob", { timeout: this.timeout }).then(normalizeMetadata);
+    const load = () => describeObject("fieldJob", { timeout: this.timeout }).then(normalizeMetadata);
+    const pending = context.identityVerified && context.subjectId && context.tenantId
+      ? readTicketMetadata(key, load, async () => {
+        const current = await this.contextSnapshot();
+        return `${current.context.key}:${current.credentialKey}`;
+      }) : load();
     reads?.set(key, pending);
     try { return await pending; }
     catch (error) {
@@ -517,8 +526,9 @@ export class CrmTicketBackend implements TicketBackend {
         fields: {},
         formVersion: "identity-unverified",
       };
-    const raw = await this.send(
-      contract.probe.request,
+    const probeRequest = contract.probe.request;
+    const probe = () => this.send(
+      probeRequest,
       {
         context,
         input: { ...contract.defaults, ...input },
@@ -527,6 +537,10 @@ export class CrmTicketBackend implements TicketBackend {
       },
       "read",
     );
+    // Native task permissions are one map for all actions on this record.
+    // Only share the exact fixed read in this capability inspection.
+    const raw = reusable && canonical(probeRequest) === canonical(fieldJobPermissionRequest())
+      ? await (snapshot.workflowPermission ??= probe()) : await probe();
     const form = contract.probe.formPath
       ? parseInput(formSchema, at(raw, contract.probe.formPath))
       : parseInput(formSchema, {});
@@ -670,9 +684,11 @@ export class CrmTicketBackend implements TicketBackend {
       }
       verification = verifyTicketRecord(record, checks, create, serverAction === "attachment_link");
     }
-    for (const group of contract.verify.additional ?? []) {
+    const related = await mapTicketReads(contract.verify.additional ?? [], async (group) => {
       const conditions = group.checks.map(({ field, expected }) => ({ field, expected: template(expected, bindings) }));
-      const result = await verifyRelatedRecords(group.query, linkId(group.query), conditions, this.resource.bind(this), group.name);
+      return verifyRelatedRecords(group.query, linkId(group.query), conditions, this.resource.bind(this), group.name);
+    });
+    for (const result of related) {
       if (result.status !== "verified") verification.status = "pending";
       verification.checks.push(...result.checks);
       if (result.incompleteSources) (verification.incompleteSources ??= []).push(...result.incompleteSources);

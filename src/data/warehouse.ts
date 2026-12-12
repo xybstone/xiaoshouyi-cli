@@ -92,6 +92,12 @@ async function open(file: string, readOnly = false) {
           )
             db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
         }
+        // Older writers use positional INSERTs into snapshots and jobs. Keep
+        // counters separate and only trust them for the exact publication/cursor.
+        db.exec(`CREATE TABLE IF NOT EXISTS snapshot_counts (
+          object TEXT PRIMARY KEY, generation TEXT NOT NULL, n INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS job_counts (
+          object TEXT PRIMARY KEY, upper_ms INTEGER NOT NULL, last_id TEXT, fetched INTEGER NOT NULL);`);
         db.exec(
           "CREATE INDEX IF NOT EXISTS records_lookup ON records(object,lookup,id) WHERE lookup IS NOT NULL",
         );
@@ -120,6 +126,43 @@ function codeOf(value: unknown, property: string) {
   return null;
 }
 
+function ticketGroup(record: Record<string, unknown>) {
+  return JSON.stringify([
+    codeOf(record.entityType, "id"),
+    codeOf(record.status, "value"),
+    codeOf(record.customItem62__c, "value"),
+  ]);
+}
+
+function publishedCounts(db: DatabaseSync) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshot_counts'").get())
+    return new Map<string, number>();
+  const rows = db.prepare("SELECT object,n FROM snapshot_counts JOIN snapshots USING(object,generation)").all();
+  return new Map(rows.map((row) => [String(row.object), Number(row.n)]));
+}
+
+function ticketCounts(db: DatabaseSync, publishedCount: unknown) {
+  const counts = new Map<string, number>();
+  if (typeof publishedCount === "number") {
+    // A covering index avoids reading the (potentially wide) JSON records.
+    let indexed = 0;
+    const query = db.prepare(`SELECT lookup, count(*) AS n FROM records INDEXED BY records_lookup
+      WHERE object='fieldJob' AND lookup IS NOT NULL GROUP BY lookup`);
+    for (const row of query.iterate()) {
+      counts.set(String(row.lookup), Number(row.n));
+      indexed += Number(row.n);
+    }
+    if (indexed === publishedCount) return counts;
+    counts.clear();
+  }
+  // Legacy snapshots and partial upgrades may have rows without an index key.
+  for (const row of db.prepare("SELECT body FROM records WHERE object='fieldJob'").iterate()) {
+    const tuple = ticketGroup(JSON.parse(String(row.body)));
+    counts.set(tuple, (counts.get(tuple) ?? 0) + 1);
+  }
+  return counts;
+}
+
 /** Tenant decisions are explicit. An unknown status never implies an active workflow. */
 export async function ticketSummary(rawRules: unknown = [], offline = false) {
   const mapping = new Map<string, z.output<typeof ruleSchema>>();
@@ -136,31 +179,22 @@ export async function ticketSummary(rawRules: unknown = [], offline = false) {
     if (!snapshot) throw new Error("请先同步 fieldJob 工单快照");
     const business = { open: 0, resolved: 0, closed: 0, void: 0, unknown: 0 };
     const workflow = { active: 0, ended: 0, unknown: 0 };
-    const groups = new Map<
-      string,
-      { entityType: string | null; status: string | null; stage: string | null; count: number }
-    >();
+    const groups = [];
     let total = 0;
-    for (const row of db.prepare("SELECT body FROM records WHERE object='fieldJob'").iterate()) {
-      const record = JSON.parse(String(row.body));
-      const entityType = codeOf(record.entityType, "id"),
-        status = codeOf(record.status, "value"),
-        stage = codeOf(record.customItem62__c, "value");
-      const tuple = JSON.stringify([entityType, status, stage]);
+    for (const [tuple, count] of ticketCounts(db, publishedCounts(db).get("fieldJob"))) {
+      const [entityType, status, stage] = JSON.parse(tuple) as (string | null)[];
       const rule = mapping.get(tuple);
-      const group = groups.get(tuple) ?? { entityType, status, stage, count: 0 };
-      group.count++;
-      groups.set(tuple, group);
-      business[rule?.business ?? "unknown"]++;
-      workflow[rule?.workflow ?? "unknown"]++;
-      total++;
+      groups.push({ entityType, status, stage, count });
+      business[rule?.business ?? "unknown"] += count;
+      workflow[rule?.workflow ?? "unknown"] += count;
+      total += count;
     }
     return {
       ...provenance(offline),
       published: snapshot.published,
       total,
       watermark: snapshot.watermark,
-      groups: [...groups.values()],
+      groups,
       business,
       workflow,
       scope: "按本地快照和指定映射统计。流程分类采用规则推断，未逐单查询任务。SLA 和通知不在此统计范围。",
@@ -187,14 +221,14 @@ export async function warehouseStatus(offline = false) {
   const db = await open(file, true);
   try {
     db.exec("BEGIN");
+    const counts = publishedCounts(db);
     return {
       ...provenance(offline),
       file,
-      snapshots: db
-        .prepare(
-          `SELECT *, (SELECT count(*) FROM records WHERE object=snapshots.object) AS rows FROM snapshots`,
-        )
-        .all(),
+      snapshots: db.prepare("SELECT * FROM snapshots").all().map((snapshot) => ({
+        ...snapshot,
+        rows: counts.get(String(snapshot.object)) ?? db.prepare("SELECT count(*) AS rows FROM records WHERE object=?").get(snapshot.object)!.rows,
+      })),
       jobs: db.prepare("SELECT object, lower_ms, upper_ms, remaining FROM jobs").all(),
     };
   } finally {
@@ -203,6 +237,7 @@ export async function warehouseStatus(offline = false) {
 }
 
 function lookupKey(object: string, row: Record<string, unknown>) {
+  if (object === "fieldJob") return ticketGroup(row);
   if (object === "order") return typeof row.po === "string" ? row.po.trim() : null;
   if (object === "quoteLine") {
     try {
@@ -281,18 +316,29 @@ export async function syncObject(raw: SyncOptions) {
       throw new Error(`更新时间为空、超出业务范围或单位不符，请核对 ${timeField} 和 --time-unit ${timeUnit}`);
     let lastId = saved?.last_id ? recordId(saved.last_id) : undefined;
     let remaining = saved?.remaining == null ? undefined : Number(saved.remaining);
+    // Old checkpoints staged every record. New checkpoints persist the number
+    // fetched separately because unchanged overlap rows no longer enter pending.
+    let fetched = saved
+      ? Number(db.prepare("SELECT fetched FROM job_counts WHERE object=? AND upper_ms=? AND last_id IS ?")
+          .get(object, upper, lastId ?? null)?.fetched ?? db.prepare("SELECT count(*) AS n FROM pending WHERE object=?").get(object)!.n)
+      : 0;
     if (!saved)
       commit(db, () => {
         db.prepare("DELETE FROM pending WHERE object=?").run(object);
-        db.prepare("INSERT OR REPLACE INTO jobs VALUES(?,?,?,?,NULL,NULL)").run(
+        db.prepare("DELETE FROM job_counts WHERE object=?").run(object);
+        db.prepare("INSERT OR REPLACE INTO jobs(object,projection,lower_ms,upper_ms) VALUES(?,?,?,?)").run(
           object,
           projection,
           lower,
           upper,
         );
       });
-    const insert = db.prepare("INSERT INTO pending VALUES(?,?,?,?)");
+    const insert = db.prepare(lower
+      ? `INSERT INTO pending(object,id,body,lookup) SELECT :object,:id,:body,:lookup WHERE NOT EXISTS (
+           SELECT 1 FROM records WHERE object=:object AND id=:id AND body=:body AND lookup IS :lookup)`
+      : "INSERT INTO pending(object,id,body,lookup) VALUES(:object,:id,:body,:lookup)");
     const checkpoint = db.prepare("UPDATE jobs SET last_id=?,remaining=? WHERE object=?");
+    const progress = db.prepare("INSERT OR REPLACE INTO job_counts(object,upper_ms,last_id,fetched) VALUES(?,?,?,?)");
     let pages = 0;
     while (remaining !== 0) {
       const sql = `select ${columns.join(",")} from ${object} where ${timeField} >= ${lower / scale} and ${timeField} < ${upper / scale}${lastId ? ` and id > ${lastId}` : ""}`;
@@ -313,16 +359,27 @@ export async function syncObject(raw: SyncOptions) {
           )
             throw new Error("同步返回字段缺失或不满足更新时间单位与窗口，已保留上次发布版本");
           const body = Object.fromEntries(columns.map((field) => [field, row[field]]));
-          insert.run(object, recordId(row.id), JSON.stringify(body), lookupKey(object, body));
+          insert.run({ object, id: recordId(row.id), body: JSON.stringify(body), lookup: lookupKey(object, body) });
         }
+        fetched += page.count;
         checkpoint.run(lastId ?? null, remaining!, object);
+        progress.run(object, upper, lastId ?? null, fetched);
       });
     }
     if (file !== (await warehousePath())) throw new Error("同步期间账号发生变化");
     const mode = lower === 0 ? "full" : "incremental";
-    const changed = db.prepare("SELECT count(*) AS rows FROM pending WHERE object=?").get(object)!.rows;
     let generation = previous?.generation;
+    let rowsChanged = 0;
     commit(db, () => {
+      // Count new IDs before merge. For a full replacement all fetched rows
+      // become visible. Incremental updates never delete existing records.
+      let rowCount = fetched;
+      if (lower) {
+        const current = publishedCounts(db).get(object) ?? db.prepare("SELECT count(*) AS n FROM records WHERE object=?").get(object)!.n;
+        const additions = db.prepare(`SELECT count(*) AS n FROM pending p WHERE object=? AND NOT EXISTS
+          (SELECT 1 FROM records r WHERE r.object=p.object AND r.id=p.id)`).get(object)!.n;
+        rowCount = Number(current) + Number(additions);
+      }
       if (!lower) db.prepare("DELETE FROM records WHERE object=?").run(object);
       // Overlap regularly returns rows we have already published. Avoid rewriting the index
       // and invalidating every analytical column when only the watermark advances.
@@ -334,9 +391,11 @@ export async function syncObject(raw: SyncOptions) {
         WHERE records.body IS NOT excluded.body OR records.lookup IS NOT excluded.lookup`,
         )
         .run(object);
-      if (!lower || merge.changes || !generation) generation = randomUUID();
+      rowsChanged = Number(merge.changes);
+      if (!lower || rowsChanged || !generation) generation = randomUUID();
       db.prepare("INSERT OR IGNORE INTO warehouse_identity VALUES(1,?)").run(path.basename(directory));
-      db.prepare("INSERT OR REPLACE INTO snapshots VALUES(?,?,?,?,?,?)").run(
+      db.prepare(`INSERT OR REPLACE INTO snapshots(object,projection,watermark,mode,published,generation)
+        VALUES(?,?,?,?,?,?)`).run(
         object,
         projection,
         upper,
@@ -344,10 +403,19 @@ export async function syncObject(raw: SyncOptions) {
         Date.now(),
         generation!,
       );
+      db.prepare("INSERT OR REPLACE INTO snapshot_counts(object,generation,n) VALUES(?,?,?)").run(object, generation!, rowCount);
+      db.prepare("DELETE FROM job_counts WHERE object=?").run(object);
       db.prepare("DELETE FROM jobs WHERE object=?").run(object);
       db.prepare("DELETE FROM pending WHERE object=?").run(object);
     });
     let cacheCleanupPending = false;
+    if (previous?.generation !== generation && ["order", "orderProduct", "quoteLine", "quote"].includes(object)) {
+      try {
+        rmSync(path.join(directory, "reconciliation.json"), { force: true });
+      } catch {
+        cacheCleanupPending = true;
+      }
+    }
     if (
       previous?.generation !== generation &&
       typeof previous?.generation === "string" &&
@@ -368,7 +436,8 @@ export async function syncObject(raw: SyncOptions) {
       from: lower,
       until: upper,
       pages,
-      rowsInWindow: changed,
+      rowsInWindow: fetched,
+      rowsChanged,
       resumed: !!saved,
       consistency: "best_effort",
       deletesReconciled: !lower,
