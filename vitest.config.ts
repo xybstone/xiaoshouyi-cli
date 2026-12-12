@@ -17,6 +17,7 @@ export default defineConfig({
       XSY_MAX_QUEUE: "",
       XSY_MCP_TOOL_TIMEOUT_MS: "",
       XSY_MCP_MAX_CALLS: "",
+      XSY_MCP_MAX_SUBSCRIBERS: "",
       XSY_MCP_MAX_RESULT_BYTES: "",
       XSY_MCP_AUDIT: "",
       XSY_STANDARD_PRICEBOOK_ID: "",

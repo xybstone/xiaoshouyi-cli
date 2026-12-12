@@ -1,11 +1,13 @@
 // Exercise the real MCP handler, service, ledger and review execution boundary.
 // The only injection is a synthetic local service/backend. No CRM calls.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { getApiClient, resetApiClient } from "../../../src/api/client.js";
+import { callMcpTool, mcpToolDefinitions } from "../../../src/mcp-tools.js";
 import { CrmTicketBackend } from "../../../src/tickets/backend.js";
 import { OperationStore } from "../../../src/tickets/operation-store.js";
 import { operationReviewFingerprint } from "../../../src/tickets/actions.js";
@@ -78,6 +80,38 @@ function callReview(plan: TicketPlan, review: OperationReview, approval: string,
   return callTicketTool("tickets_operation_review", { operationId: plan.planId, fingerprint: plan.fingerprint, approval, review, ...overrides });
 }
 const review: OperationReview = { outcome: "applied", reviewedBy: "synthetic-operator", evidenceReferences: ["synthetic audit record"], resultId: "100" };
+
+describe("工单工具发现与实际输入一致", () => {
+  it("严格客户端按发现的 JSON Schema 校验最小输入，服务端应用可选默认值", async () => {
+    const { server, plan } = await setup(true);
+    const id = [...server.tickets.keys()][0];
+    const validator = new AjvJsonSchemaValidator();
+    const tools = mcpToolDefinitions();
+    const validate = (name: string, input: Record<string, unknown>) => {
+      const tool = tools.find((entry) => entry.name === name);
+      if (!tool) throw new Error(`Missing tool: ${name}`);
+      return validator.getValidator(tool.inputSchema)(input);
+    };
+    const call = (name: string, input: Record<string, unknown>) => {
+      const result = validate(name, input);
+      expect(result.valid, `${name}: ${result.errorMessage}`).toBe(true);
+      return callMcpTool(name, input);
+    };
+    expect(await call("tickets_capabilities", {})).toHaveProperty("actions");
+    expect(await call("tickets_search", {})).toMatchObject({ page: 1, size: 20, records: [{ id }] });
+    expect(await call("tickets_get", { id })).toMatchObject({ id, status: "New" });
+    expect(await call("tickets_timeline", { id })).toMatchObject({ page: 1, size: 20 });
+    expect(await call("tickets_operation_get", { operationId: plan.operationId })).toMatchObject({ state: "outcome_unknown" });
+    expect(await call("tickets_prepare", { action: "service_report" })).toMatchObject({ status: "blocked", code: "UNVERIFIED" });
+    expect(await call("tickets_prepare", { action: "create", input: { name: "Synthetic", entityType: "2" } })).toMatchObject({ status: "ready" });
+    expect(await call("tickets_reference_resolve", { kind: "customer", id: "1" })).toMatchObject({ status: "blocked" });
+    expect(validate("tickets_get", {}).valid).toBe(false);
+    expect(validate("tickets_search", { page: 0 }).valid).toBe(false);
+    expect(validate("tickets_prepare", {}).valid).toBe(false);
+    expect(validate("tickets_execute", { planId: plan.planId, fingerprint: plan.fingerprint }).valid).toBe(false);
+    expect(server.writes).toHaveLength(1);
+  });
+});
 
 describe("MCP人工核对的独立授权用途与具体结论绑定", () => {
   it("旧执行授权和显式execute授权都不能用于人工核对", async () => {

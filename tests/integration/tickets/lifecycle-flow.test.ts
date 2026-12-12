@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getApiClient, resetApiClient } from "../../../src/api/client.js";
+import { withBudget } from "../../../src/api/budget.js";
 import { CrmTicketBackend } from "../../../src/tickets/backend.js";
 import { OperationStore } from "../../../src/tickets/operation-store.js";
 import { TicketService } from "../../../src/services/ticket.service.js";
@@ -78,6 +79,60 @@ async function finish(service: TicketService, id: string) {
 }
 
 describe("同一张合成工单的完整服务/传输生命周期", () => {
+  it.each(["AbortError", "TimeoutError"])("dispatching 已落盘、尚未入队时发生 %s，明确未提交且不重发", async (name) => {
+    const { service, server } = setup([], true);
+    const request = { action: "create", input: { name: "Synthetic cancelled create", entityType: "2" }, idempotencyKey: `before:${name}` };
+    const prepared = await service.prepare(request);
+    if (prepared.status !== "ready") throw new Error("Synthetic plan not ready");
+    const { plan } = prepared;
+    const controller = new AbortController();
+    const persist = service.store.persist.bind(service.store);
+    service.store.persist = async (operation) => {
+      await persist(operation);
+      if (operation.state === "dispatching") controller.abort(new DOMException("Synthetic cancellation", name));
+    };
+    const execute = () => service.execute(plan.planId, confirm(plan));
+    const result = await withBudget("tickets_execute", controller.signal, false, execute);
+    expect(result).toMatchObject({ state: "not_applied", errorCode: "CANCELLED_BEFORE_DISPATCH" });
+    expect(await service.prepare(request)).toMatchObject({ reused: true, state: "not_applied", plan: { planId: plan.planId } });
+    expect((await execute()).state).toBe("not_applied");
+    const recovered = await service.operation(plan.operationId, true);
+    expect(recovered.state).toBe("not_applied");
+    expect(recovered.recoveryHistory).toBeUndefined();
+    expect(server.requests.filter((r) => r.method === "POST")).toHaveLength(0);
+    expect(server.writes).toHaveLength(0);
+  });
+
+  it.each([["AbortError", "CANCELLED"], ["TimeoutError", "DEADLINE_EXCEEDED"]])(
+    "写入后 %s 丢失回执时保留未知，重复执行和关联回查都不再提交",
+    async (name, code) => {
+      const { service, server } = setup([], true);
+      const request = { action: "create", input: { name: "Synthetic interrupted response", entityType: "2" }, idempotencyKey: `after:${name}` };
+      const prepared = await service.prepare(request);
+      if (prepared.status !== "ready") throw new Error("Synthetic plan not ready");
+      const { plan } = prepared;
+      const controller = new AbortController();
+      getApiClient().defaults.adapter = async (config) => {
+        const response = await server.adapter(config);
+        if (config.url === "/synthetic/actions/create") {
+          controller.abort(new DOMException("Synthetic cancellation", name));
+          throw Object.assign(new Error("Synthetic response lost"), { code });
+        }
+        return response;
+      };
+      const execute = () => service.execute(plan.planId, confirm(plan));
+      const result = await withBudget("tickets_execute", controller.signal, false, execute);
+      expect(result.state).toBe("outcome_unknown");
+      expect(await service.prepare(request)).toMatchObject({ reused: true, state: "outcome_unknown", plan: { planId: plan.planId } });
+      expect((await execute()).state).toBe("outcome_unknown");
+      const recovered = await service.operation(plan.operationId, true);
+      expect(recovered.state).toBe("verified");
+      expect(recovered.recoveryHistory?.at(-1)).toMatchObject({ status: "matched", matchedCount: 1 });
+      expect(server.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+      expect(server.writes).toHaveLength(1);
+    },
+  );
+
   it("创建草稿→提交→分派→领取→追加处理记录→工时/报告→解决→完成→关闭，并逐步核对主表和审计副作用", async () => {
     const s = setup();
     const id = await processing(s.service);

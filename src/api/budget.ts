@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import axios, { type AxiosAdapter, type InternalAxiosRequestConfig } from "axios";
-import { XsyError } from "./errors.js";
+import { authErrorCodes, XsyError } from "./errors.js";
 
 interface Scope {
   signal: AbortSignal;
@@ -14,11 +14,24 @@ interface Scope {
   returnedRows: number;
   rateLimited: number;
   retries: number;
+  authMs: number;
+  authChecks: number;
+  authCacheHits: number;
+  serializationMs: number;
+  responseBytes: number;
 }
 
 const context = new AsyncLocalStorage<Scope>();
 export function readSignal() {
   return context.getStore()?.signal;
+}
+export function observeAuth(elapsedMs: number, cacheHit: boolean) {
+  const scope = context.getStore();
+  if (scope) {
+    scope.authChecks++;
+    scope.authMs += Math.round(elapsedMs);
+    if (cacheHit) scope.authCacheHits++;
+  }
 }
 export function observeResponse(data: unknown) {
   const scope = context.getStore();
@@ -68,7 +81,7 @@ function pump() {
   }
 }
 
-function acquire(bulk: boolean, signal?: AbortSignal): Promise<() => void> {
+async function acquire(bulk: boolean, signal?: AbortSignal): Promise<() => void> {
   if (waiting.length >= integerSetting("XSY_MAX_QUEUE", 128, 4096))
     throw new BudgetError("QUEUE_FULL", "CRM 请求队列已满，请稍后再试");
   if (signal?.aborted) throw abortError(signal);
@@ -102,11 +115,38 @@ type Aggregate = Omit<Scope, "signal" | "bulk"> & {
   calls: number;
   failures: number;
   cancelled: number;
+  rejected: number;
+  errors: Record<string, number>;
   samples: number[];
 };
 function counters() {
-  return { requests: 0, queueMs: 0, upstreamMs: 0, pages: 0, returnedRows: 0, rateLimited: 0, retries: 0 };
+  return {
+    requests: 0,
+    queueMs: 0,
+    upstreamMs: 0,
+    pages: 0,
+    returnedRows: 0,
+    rateLimited: 0,
+    retries: 0,
+    authMs: 0,
+    authChecks: 0,
+    authCacheHits: 0,
+    serializationMs: 0,
+    responseBytes: 0,
+  };
 }
+const errorCodes = new Set([
+  "BUSY",
+  "RESULT_TOO_LARGE",
+  "SERIALIZATION_FAILED",
+  "QUEUE_FULL",
+  "DEADLINE_EXCEEDED",
+  "CANCELLED",
+  "CANCELLED_BEFORE_DISPATCH",
+  "PLAN_EXPIRED",
+  "VALIDATION_FAILED",
+  ...authErrorCodes,
+]);
 const stats = new Map<string, Aggregate>();
 // Count observed operations only. Listing metrics never reads private ledger files.
 const unresolved = new Map<string, { state: string; since: number }>();
@@ -161,13 +201,14 @@ export function requestMetrics() {
   };
 }
 
-export async function withBudget<T>(
+export async function withBudget<T, R = T>(
   name: string,
   signal: AbortSignal,
   bulk: boolean,
   run: () => Promise<T>,
   actor?: string,
-) {
+  render?: (value: T) => { output: R; bytes: number },
+): Promise<R> {
   const scope: Scope = { ...counters(), signal, bulk };
   const start = performance.now();
   const entry = stats.get(name) ?? {
@@ -175,6 +216,8 @@ export async function withBudget<T>(
     calls: 0,
     failures: 0,
     cancelled: 0,
+    rejected: 0,
+    errors: {} as Record<string, number>,
     samples: [] as number[],
   };
   stats.set(name, entry);
@@ -192,15 +235,26 @@ export async function withBudget<T>(
       )
     )
       outcome = state;
-    return result;
+    if (!render) return result as unknown as R;
+    const encoding = performance.now();
+    try {
+      const { output, bytes } = render(result);
+      scope.responseBytes += bytes;
+      return output;
+    } finally {
+      scope.serializationMs += Math.round(performance.now() - encoding);
+    }
   } catch (error) {
     entry.failures++;
-    outcome = "error";
+    const failure = signal.aborted ? abortError(signal) : error;
+    const code = (failure as { code?: unknown } | null)?.code;
+    outcome = typeof code === "string" && errorCodes.has(code) ? code : "TOOL_ERROR";
+    entry.errors[outcome] = (entry.errors[outcome] ?? 0) + 1;
+    if (outcome === "BUSY") entry.rejected++;
     if (signal.aborted) {
       entry.cancelled++;
-      throw abortError(signal);
     }
-    throw error;
+    throw failure;
   } finally {
     const elapsedMs = Math.round(performance.now() - start);
     entry.samples.push(elapsedMs);

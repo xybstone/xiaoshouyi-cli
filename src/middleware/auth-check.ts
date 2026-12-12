@@ -23,7 +23,8 @@ export function withAuth<T extends unknown[]>(
         await fn(...args);
       });
     } catch (error) {
-      console.error(JSON.stringify({ status: "error", message: classifyError(error).message }));
+      const reason = classifyError(error);
+      console.error(JSON.stringify({ status: "error", code: reason instanceof AuthError ? reason.code : reason.name, message: reason.message }));
       process.exitCode = 1;
     }
   };

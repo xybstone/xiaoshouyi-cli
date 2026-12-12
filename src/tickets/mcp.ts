@@ -118,7 +118,7 @@ export function ticketToolDefinitions() {
       return {
         name,
         description: descriptions[name],
-        inputSchema: z.toJSONSchema(schemas[name]),
+        inputSchema: z.toJSONSchema(schemas[name], { io: "input" }),
         annotations: {
           readOnlyHint: readOnly,
           destructiveHint: name === "tickets_execute",

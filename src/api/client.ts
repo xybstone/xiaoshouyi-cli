@@ -3,7 +3,7 @@
 import axios, { type AxiosInstance, type AxiosError, type InternalAxiosRequestConfig } from "axios";
 import { getAuthManager } from "../auth/manager.js";
 import { DEFAULT_TIMEOUT } from "../config.js";
-import { AuthError } from "./errors.js";
+import { AuthError, classifyAuthError } from "./errors.js";
 import { budgetAdapter, observeResponse, readSignal } from "./budget.js";
 import { cliTimeout, previewWrite } from "../middleware/cli-policy.js";
 
@@ -56,7 +56,7 @@ export function getApiClient(): AxiosInstance {
         if (target.protocol !== "https:" || target.origin !== origin || target.username || target.password)
           throw new Error();
       } catch {
-        throw new AuthError("请求地址与 NeoCRM 会话环境不一致；未发送凭据。");
+        throw new AuthError("请求地址与 NeoCRM 会话环境不一致；未发送凭据。", "AUTH_SCOPE_CHANGED");
       }
       // Never let a redirect forward the isolated bearer token to another host.
       config.maxRedirects = 0;
@@ -86,7 +86,8 @@ export function getApiClient(): AxiosInstance {
       const token = await manager.getToken();
       if (!token) throw new AuthError();
       config.headers.Authorization = `Bearer ${token}`;
-    } catch {
+    } catch (error) {
+      if (process.env.XSY_NEOCRM_PROJECT || error instanceof AuthError) throw classifyAuthError(error);
       // A failed refresh must not delete credentials, especially on a network error.
       throw new AuthError("Token 刷新或身份复核失败，请验证当前凭据来源；没有切换账号或清除凭据。");
     }

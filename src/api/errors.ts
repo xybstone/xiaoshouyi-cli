@@ -7,12 +7,44 @@ export class XsyError extends Error {
   }
 }
 
-/** 认证失败（未登录或 token 无效） */
+// At the credential boundary report only known error codes and our own messages.
+// An upstream message, nested cause or URL can contain the full auth request.
+const authMessages = {
+  AUTH_REQUIRED: "NeoCRM 需要重新登录，请在原隔离环境验证登录状态。",
+  FORBIDDEN: "NeoCRM 拒绝了当前账号的访问，请核对接口权限。",
+  NETWORK_ERROR: "NeoCRM 身份服务连接失败，请检查网络后重试。",
+  REQUEST_TIMEOUT: "NeoCRM 身份服务请求超时，请稍后重试。",
+  AUTH_SCOPE_CHANGED: "NeoCRM 账号、租户或环境已变化，请确认账号后重启调用进程并重新准备计划。",
+  AUTH_UNAVAILABLE: "NeoCRM 会话暂不可用，请检查原隔离环境后重试。",
+  CREDENTIAL_PERMISSIONS: "NeoCRM 私有凭据路径或权限不符合要求，请检查原隔离环境。",
+  AUTH_LOCK_TIMEOUT: "NeoCRM 凭据正在由其他进程更新，请稍后重试。",
+} as const;
+export type AuthErrorCode = keyof typeof authMessages;
+export const authErrorCodes = Object.freeze(Object.keys(authMessages) as AuthErrorCode[]);
+
 export class AuthError extends XsyError {
-  constructor(message = "认证失败，请先运行: xsy auth login") {
+  constructor(message = "认证失败，请先运行: xsy auth login", readonly code: AuthErrorCode = "AUTH_REQUIRED") {
     super(message);
     this.name = "AuthError";
   }
+}
+
+export function classifyAuthError(error: unknown): AuthError {
+  const source = error && typeof error === "object" ? error as {
+    code?: unknown; status?: unknown; response?: { status?: unknown }; details?: { status?: unknown };
+  } : {};
+  const status = source.response?.status ?? source.details?.status ?? source.status ?? source.code;
+  const code = source.code;
+  let safe: AuthErrorCode = "AUTH_UNAVAILABLE";
+  if (status === 403 || status === "403" || error instanceof PermissionError) safe = "FORBIDDEN";
+  else if (status === 401 || status === "401") safe = "AUTH_REQUIRED";
+  else if (typeof code === "string" && Object.hasOwn(authMessages, code)) safe = code as AuthErrorCode;
+  else if (code === "AUTH_FAILED" || code === "CREDENTIAL_FORMAT") safe = "AUTH_REQUIRED";
+  else if (code === "AUTH_CHANGED") safe = "AUTH_SCOPE_CHANGED";
+  else if (code === "CREDENTIAL_ACCESS" || code === "FILE_SECURITY_ERROR" || code === "EACCES" || code === "EPERM") safe = "CREDENTIAL_PERMISSIONS";
+  else if (code === "ECONNABORTED" || code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT" || status === 408 || status === 504) safe = "REQUEST_TIMEOUT";
+  else if (code === "ENOTFOUND" || code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EAI_AGAIN" || error instanceof NetworkError) safe = "NETWORK_ERROR";
+  return new AuthError(authMessages[safe], safe);
 }
 
 export class PermissionError extends XsyError {

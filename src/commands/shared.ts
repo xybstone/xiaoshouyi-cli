@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { ApiError, classifyError } from "../api/errors.js";
+import { ApiError, AuthError, classifyError } from "../api/errors.js";
 import { formatOutput } from "../api/format.js";
 import { requireAuth } from "../middleware/auth-check.js";
 import { withCliPolicy } from "../middleware/cli-policy.js";
@@ -27,7 +27,7 @@ export function parseData(opts: BusinessOptions): Record<string, unknown> {
 
 export function handleError(error: unknown): void {
   const e = classifyError(error);
-  console.log(JSON.stringify({ status: "error", code: e instanceof ApiError ? e.code : e.name, message: e.message }));
+  console.log(JSON.stringify({ status: "error", code: e instanceof ApiError || e instanceof AuthError ? e.code : e.name, message: e.message }));
   process.exitCode = 1;
 }
 

@@ -8,6 +8,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import pkg from "../package.json" with { type: "json" };
 import { availableTools, invokeTool, type Caller } from "./mcp-runtime.js";
+import { createReadinessProbe } from "./mcp-readiness.js";
 import { enableMetrics, requestMetrics } from "./api/budget.js";
 
 export interface McpHttpOptions {
@@ -174,6 +175,7 @@ function protocolServer(caller: Caller, disconnected: AbortSignal) {
 export function createMcpHttpServer(options: McpHttpOptions) {
   validateOptions(options);
   enableMetrics();
+  const readiness = createReadinessProbe();
   const callers = (
     options.clients ?? (options.token ? [{ token: options.token, name: "default", tools: undefined }] : [])
   ).map(({ token, ...caller }) => ({
@@ -246,6 +248,21 @@ export function createMcpHttpServer(options: McpHttpOptions) {
         return;
       }
       caller = match.caller;
+    }
+    if (req.url === "/ready") {
+      if (!callers.length || (caller.tools && !caller.tools.includes("ready"))) {
+        jsonError(res, 403, "当前客户端未授权检查 CRM 依赖");
+        return;
+      }
+      if (req.method !== "GET") {
+        res.setHeader("Allow", "GET");
+        jsonError(res, 405, "CRM 依赖检查只允许 GET");
+        return;
+      }
+      const result = await readiness(caller.name);
+      res.writeHead(result.status === "ready" ? 200 : 503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(result));
+      return;
     }
     if (req.url === "/metrics" && req.method === "GET") {
       if (caller.tools && !caller.tools.includes("metrics")) {
