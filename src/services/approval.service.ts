@@ -41,7 +41,7 @@ interface CreekflowQueryResponse {
 
 // ---- 工具函数 ----
 
-function getCrmHeaders() {
+function getCrmHeaders(session?: string) {
   const mgr = getAuthManager();
   const status = mgr.getStatus();
   // 从 cookie 中提取 c-user 作为 xsy-user-id
@@ -49,7 +49,7 @@ function getCrmHeaders() {
   if (!userId) {
     try {
       // 从 cookie 中解析
-      const cookie = getCrmCookie() || "";
+      const cookie = session || getCrmCookie() || "";
       const match = cookie.match(/c-user=(\d+)/);
       if (match) userId = match[1];
     } catch { /* ignore */ }
@@ -82,9 +82,10 @@ export async function queryApprovalWorkItems(
   _statusFilter?: number,
   page = 1,
   size = 20,
+  candidate?: string,
 ): Promise<ApiResponse<QueryResult>> {
   try {
-    const cookie = await getCookieOrThrow();
+    const cookie = candidate ?? await getCookieOrThrow();
 
     const requestBody = {
       data: {
@@ -111,8 +112,9 @@ export async function queryApprovalWorkItems(
         timeout: DEFAULT_TIMEOUT,
         headers: {
           Cookie: cookie,
-          ...getCrmHeaders(),
+          ...getCrmHeaders(cookie),
         },
+        maxRedirects: 0,
       }
     );
 
@@ -126,7 +128,8 @@ export async function queryApprovalWorkItems(
       };
     }
 
-    const records = data.data?.records || [];
+    if (!Array.isArray(data.data?.records)) throw new Error("审批响应缺少记录列表，无法确认待办");
+    const records = data.data.records;
     const mapped = records.map((r) => ({
       id: r.id,
       name: r.name || r.procName || "",

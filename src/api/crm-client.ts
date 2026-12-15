@@ -170,77 +170,24 @@ export async function loginCrm(): Promise<string> {
   const manager = getAuthManager();
   const token = await manager.getToken();
   const existingCookie = getCrmCookie();
-  const existingParts = existingCookie ? parseCookies(existingCookie) : {};
-
-  // 尝试方式：用 token 尝试 neologin 端点
-  // 销售易 CRM 验证 access_token 来创建会话
-  if (token) {
-    try {
-      const resp = await axios.get<string>(
-        `${CRM_BASE_URL}/neologin/skip/v2/auc/oauth2/token/info`,
-        {
-          params: { access_token: token },
-          timeout: DEFAULT_TIMEOUT,
-          maxRedirects: 0,
-          validateStatus: () => true,
-          headers: { Cookie: existingCookie || "" },
-        }
-      );
-
-      const setCookies = resp.headers["set-cookie"];
-      if (setCookies) {
-        const newSession = Array.isArray(setCookies) ? setCookies : [setCookies];
-        const sessionParts = newSession
-          .map((c: string) => String(c).split(";")[0])
-          .filter(Boolean);
-        if (sessionParts.length > 0) {
-          const newCookie = sessionParts.join("; ");
-          saveCrmCookie(newCookie);
-          return newCookie;
-        }
-      }
-    } catch { /* 继续 */ }
+  if (process.env.XSY_CRM_COOKIE) throw new AuthError("请在授权来源更新环境会话");
+  const { queryApprovalWorkItems } = await import("../services/approval.service.js");
+  try {
+    const response = await axios.get(`${CRM_BASE_URL}/neologin/skip/v2/auc/oauth2/token/info`, {
+      params: { access_token: token }, timeout: DEFAULT_TIMEOUT, maxRedirects: 0,
+      headers: { Cookie: existingCookie || "" },
+    });
+    const updates = response.headers["set-cookie"] ?? [];
+    if (!updates.length) throw new AuthError("未获取新会话");
+    const candidate = mergeCookies(existingCookie, updates.map((v: string) => v.split(";")[0]).join("; "));
+    const check = await queryApprovalWorkItems(0, 1, 1, candidate);
+    if (check.code !== 200 || !Array.isArray(check.result?.records)) throw new AuthError("审批验证失败");
+    saveCrmCookie(candidate);
+    return candidate;
+  } catch (e) {
+    if (axios.isAxiosError(e) && (!e.response || e.response.status >= 500)) throw new Error("CRM 网络或服务异常，请稍后重试");
+    throw new AuthError("未能验证审批会话，请在本机重新授权");
   }
-
-  // 如果有已有 cookie，尝试通过访问首页获取新 session
-  if (existingCookie) {
-    try {
-      const resp = await axios.get(CRM_BASE_URL + "/", {
-        headers: { Cookie: existingCookie },
-        timeout: DEFAULT_TIMEOUT,
-        maxRedirects: 0,
-        validateStatus: () => true,
-      });
-      const setCookies = resp.headers["set-cookie"];
-      if (setCookies) {
-        const newSession = Array.isArray(setCookies) ? setCookies : [setCookies];
-        const sessionParts = newSession
-          .map((c: string) => String(c).split(";")[0])
-          .filter(Boolean);
-        if (sessionParts.length > 0) {
-          const newCookie = sessionParts.join("; ");
-          saveCrmCookie(newCookie);
-          return getCrmCookie() || newCookie;
-        }
-      }
-    } catch { /* 继续 */ }
-  }
-
-  // 最后的提示
-  const hasPassport = existingParts && Object.keys(existingParts).some(k =>
-    PASSPORT_COOKIE_PREFIXES.some(p => k.startsWith(p))
-  );
-
-  if (hasPassport) {
-    throw new Error(
-      "CRM 会话已过期，请重新在浏览器登录销售易后，运行: xsy auth crm-cookie --cookie 'JSESSIONID=...; SESSION=...'"
-    );
-  }
-
-  throw new Error(
-    "未找到 CRM Cookie。请在浏览器登录销售易 CRM，打开 F12 → Network，复制任意请求的 Cookie 头后运行:\n" +
-    "  xsy auth crm-cookie --cookie '粘贴完整 Cookie 字符串'"
-  );
 }
 
 // ---- 通用 CRM 域请求 -------

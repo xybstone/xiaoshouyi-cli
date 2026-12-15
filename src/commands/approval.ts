@@ -37,7 +37,13 @@ export function registerApprovalCommands(parent: Command): void {
         const page = parseInt(opts.page || "1");
         const size = parseInt(opts.size || "20");
         const status = opts.status ? parseInt(opts.status) : 0;
-        const resp = await queryApprovalWorkItems(status, page, size);
+        const query = () => queryApprovalWorkItems(status, page, size);
+        const resp = await query().catch(async (err) => {
+          if (!(err instanceof Error) || !/^(CRM Cookie 已过期|请先配置 CRM Cookie)/.test(err.message)) throw err;
+          await loginCrm();
+          return query();
+        });
+        if (resp.code !== 200) throw new Error(`审批查询失败 (${resp.code})`);
         console.log(formatOutput(resp, { format: fmt(opts), fields: parseFields(opts) }));
       } catch (e) { handleError(e); }
     }));
