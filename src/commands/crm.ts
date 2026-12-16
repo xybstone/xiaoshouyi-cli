@@ -15,7 +15,8 @@ import {
 import { handleError } from "./shared.js";
 
 const defaultObjects = ["order", "orderProduct", "quote", "quoteLine", "product", "priceBook", "priceBookEntry", "account", "opportunity"];
-type SyncOpts = { dir?: string; force?: boolean; only?: string; migrateLegacy?: boolean };
+const ticketObjects = ["fieldJob", "account", "user", "fieldJobSea", "fieldJobSeaItem", "department"];
+type SyncOpts = { tickets?: boolean; dir?: string; force?: boolean; only?: string; migrateLegacy?: boolean };
 type Location = Awaited<ReturnType<typeof knowledgeLocation>>;
 
 function extractEnums({ apiKey, response }: MetadataEntry) {
@@ -99,8 +100,9 @@ async function migrate(location: Location): Promise<MetadataEntry[]> {
 }
 
 async function sync(opts: SyncOpts, preview: boolean) {
+  if (opts.tickets && (opts.only !== undefined || opts.migrateLegacy)) throw new Error("--tickets 不能与 --only 或 --migrate-legacy 同时使用");
   if (opts.migrateLegacy && (opts.only !== undefined || opts.force)) throw new Error("迁移旧资料不能同时使用 --force 或 --only");
-  const targets = opts.only === undefined ? defaultObjects : [...new Set(opts.only.split(",").map(key => key.trim()))];
+  const targets = opts.tickets ? ticketObjects : opts.only === undefined ? defaultObjects : [...new Set(opts.only.split(",").map(key => key.trim()))];
   if (targets.some(key => !crmApiKey.safeParse(key).success)) throw new Error("--only 含无效的对象名称");
   const root = opts.dir ? path.resolve(opts.dir) : crmKnowledgeDir();
   const account = await accountScopeHash();
@@ -148,6 +150,7 @@ export function registerCrmCommands(parent: Command): void {
   crm.command("sync")
     .description("同步当前登录账号的字段元数据，整批成功后更新版本")
     .option("--dir <path>", "缓存根目录（默认 ~/.xiaoshouyi/crm-metadata）")
+    .option("--tickets", "同步工单、客户、用户、派工池、池成员和部门的字段定义")
     .option("--only <apiKeys>", "指定对象，逗号分隔")
     .option("--force", "刷新选定对象，保留其他对象")
     .option("--migrate-legacy", "确认旧根目录资料属于当前账号并导入，不查询对象")

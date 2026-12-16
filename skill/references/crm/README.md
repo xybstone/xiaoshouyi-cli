@@ -10,6 +10,10 @@
 xsy crm sync
 ```
 
+技服工单另运行 `xsy crm sync --tickets`，同步 `fieldJob`、`account`、`user`、`fieldJobSea`、`fieldJobSeaItem` 和 `department`，保留已有销售对象。CLI 应使用与 MCP 进程相同的认证来源和 `XSY_CRM_KNOWLEDGE_DIR`。需要刷新时加 `--force`。
+
+同步只提供字段定义。业务类型须另核对当前可用类型，客户、业务类型、池和部门的解析还需配置已核验的工单引用契约。可把当前账号确认过的组合保存在关键字典 `fieldJob.technicalSupport.references` 中，调用 `sales_crm_field_dictionary` 并传 `{"dictionaryOnly":true}` 读取。选择前核对适用范围，通过 `tickets_prepare` 的 `references` 显式传入，避免同名误选。字段资料或历史样本无法单独证明新建表单默认值。
+
 默认输出到 `~/.xiaoshouyi/crm-metadata/scopes/<账号摘要>/`。可用 `--dir` 或以下环境变量切换根目录。
 
 ```bash

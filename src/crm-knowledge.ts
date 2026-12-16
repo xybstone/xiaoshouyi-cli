@@ -61,11 +61,16 @@ export function parseMetadata(raw: string, expected?: string[]): MetadataEntry[]
 }
 
 function missingHint(): Error {
-  return new Error("当前账号的 CRM 字段资料缺失，请运行 xsy crm sync。旧版资料须核对来源后运行 xsy crm sync --migrate-legacy。");
+  return new Error("当前账号的 CRM 字段资料缺失，请运行 xsy crm sync，技服工单另运行 xsy crm sync --tickets。旧版资料须核对来源后运行 xsy crm sync --migrate-legacy。");
 }
 
-export async function getCrmFieldDictionary(): Promise<unknown> {
+export async function getCrmFieldDictionary(dictionaryOnly = false): Promise<unknown> {
   const { directory, versionDir } = await knowledgeLocation();
+  if (dictionaryOnly) {
+    const raw = await readIfExists(path.join(directory, CRM_KNOWLEDGE_FILES.dictionary));
+    if (raw === undefined) throw new Error("当前账号尚未配置关键字段字典。可去掉 dictionaryOnly 读取已同步的关联和枚举。");
+    return { dictionary: JSON.parse(raw) };
+  }
   const [dictionary, relations, guide] = await Promise.all([
     readIfExists(path.join(directory, CRM_KNOWLEDGE_FILES.dictionary)),
     versionDir && readIfExists(path.join(versionDir, CRM_KNOWLEDGE_FILES.relations)),
@@ -82,7 +87,7 @@ export async function getCrmFieldDictionary(): Promise<unknown> {
 
 let cached: { file: string; entries: Promise<Map<string, MetadataEntry["response"]>> } | undefined;
 
-export async function getCrmObjectMetadata(apiKey: string): Promise<unknown> {
+export async function getCrmObjectMetadata(apiKey: string, fields?: string[]): Promise<unknown> {
   if (!crmApiKey.safeParse(apiKey).success) throw new Error("无效 CRM 对象名");
   const { versionDir, snapshot } = await knowledgeLocation();
   if (!versionDir) throw missingHint();
@@ -97,5 +102,11 @@ export async function getCrmObjectMetadata(apiKey: string): Promise<unknown> {
   }
   const found = (await cached.entries).get(apiKey);
   if (!found) throw new Error(`未知 CRM 对象: ${apiKey}`);
-  return structuredClone(found);
+  if (!fields) return structuredClone(found);
+  const wanted = new Set(fields);
+  const selected = found.fields.filter(f => wanted.has((f.apiKey ?? f.propertyname)!));
+  const present = new Set(selected.map(f => f.apiKey ?? f.propertyname));
+  const missing = [...wanted].filter(key => !present.has(key));
+  if (missing.length) throw new Error("当前对象的字段资料中未找到 " + missing.join(", "));
+  return { apiKey, fields: structuredClone(selected) };
 }

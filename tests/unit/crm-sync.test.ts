@@ -40,6 +40,30 @@ afterEach(async () => {
 });
 
 describe("按账号隔离的 CRM 字段资料", () => {
+  it("工单同步保留销售资料，MCP 可只取当前账号字典或指定字段", async () => {
+    const { callMcpTool } = await import("../../src/mcp-tools.js");
+    const { dir } = await run("sync", "--only", "order");
+    describeObject.mockResolvedValueOnce({ code: 200, data: {
+      apiKey: "fieldJob", fields: [{ apiKey: "priority" }, { propertyname: "entityType" }],
+    } });
+    const result = await run("sync", "--tickets");
+    expect(result.status).toBe("ok");
+    expect((await knowledgeLocation()).snapshot?.objects).toEqual(expect.arrayContaining([
+      "order", "account", "fieldJob", "fieldJobSea", "fieldJobSeaItem", "department", "user",
+    ]));
+    const select = (fields: string[]) => callMcpTool("sales_crm_object_metadata", { apiKey: "fieldJob", fields });
+    expect(await select(["entityType"])).toEqual({ apiKey: "fieldJob", fields: [{ propertyname: "entityType" }] });
+    await expect(select(["priority", "unknown"])).rejects.toThrow(/unknown/);
+    await expect(select([])).rejects.toThrow(/参数/);
+    const compact = () => callMcpTool("sales_crm_field_dictionary", { dictionaryOnly: true });
+    await expect(compact()).rejects.toThrow(/尚未配置/);
+    const dictionary = { fieldJob: { technicalSupport: { autoApply: false } } };
+    await fs.writeFile(path.join(dir, files.dictionary), JSON.stringify(dictionary));
+    expect(await compact()).toEqual({ dictionary });
+    vi.stubEnv("XSY_ACCESS_TOKEN", "second-account");
+    await expect(compact()).rejects.toThrow(/尚未配置/);
+  });
+
   it("指定强制刷新保留未选对象，在新版本发布后更新进程内缓存", async () => {
     await run("sync", "--only", "quote,fieldJob,order");
     expect(await getCrmObjectMetadata("fieldJob")).toEqual(payload("fieldJob"));

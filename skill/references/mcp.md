@@ -87,8 +87,8 @@ xsy-mcp-http
 | `sales_hci_quote_details` | 分页查一体机订单及关联报价行，支持 `orderNo`、`offset`、`limit` |
 | `sales_monthly_summary` | 按北京时间签约月汇总一体机订单。`start`、`end` 格式为 `YYYY-MM-DD`，含首尾两天，默认最近 24 个自然月含本月 |
 | `sales_standard_pricebook` | 查价格表，支持 `priceBookId`、`productId`、`offset`、`limit`。ID 使用正整数字符串 |
-| `sales_crm_object_metadata` | 按 `apiKey` 读取本地对象元数据，需先[同步字段资料](crm/README.md) |
-| `sales_crm_field_dictionary` | 读取当前账号目录下的字段字典和分析说明 |
+| `sales_crm_object_metadata` | 按 `apiKey` 读取本地对象元数据。可用 `fields` 仅取 1 至 50 个字段的定义，需先[同步字段资料](crm/README.md) |
+| `sales_crm_field_dictionary` | 读取当前账号的字段字典和分析说明。仅取人工维护的关键字典时传 `{"dictionaryOnly":true}` |
 
 **分页。** `limit` 最多 100 条。订单明细按组使用 `lineOffset` 和 `lineLimit`，每组最多 1,000 条，也可能因响应大小提前分页。用该组的 `nextOffset` 续读。跨页一致性为 `best_effort`，月报发现总数变化、重复页或短页会中止汇总。
 

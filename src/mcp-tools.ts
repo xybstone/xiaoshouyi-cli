@@ -48,10 +48,13 @@ const sales = [
   salesTool("sales_order_bom", "按唯一订单号分页查询报价行、BOM、配置参数及价格。", order, orderDetail),
   salesTool("sales_order_reconciliation", "按唯一订单号核对主表金额、全部可见订单明细和报价行金额。明细分页只影响展示，金额按全量计算。", order,
     args => orderDetail(args, true)),
-  salesTool("sales_crm_field_dictionary", "查询 CRM 关键字段字典、对象关系、枚举和分析口径。", z.strictObject({}), getCrmFieldDictionary),
+  salesTool("sales_crm_field_dictionary", "查询当前账号的 CRM 关键字段字典、对象关系和枚举。查技服工单创建映射时优先用 dictionaryOnly=true，具体配置以该账号的字典为准。", z.strictObject({
+    dictionaryOnly: z.boolean().optional().describe("仅取关键字段字典，跳过完整关系、枚举和指南"),
+  }), args => getCrmFieldDictionary(args.dictionaryOnly)),
   salesTool("sales_crm_object_metadata", "查询 CRM 对象字段元数据、类型、标签、关联对象和枚举值。", z.strictObject({
     apiKey: crmApiKey.describe("对象 API Key，例如 order、orderProduct、quoteLine 或 product"),
-  }), args => getCrmObjectMetadata(args.apiKey)),
+    fields: z.array(crmApiKey).min(1).max(50).optional().describe("只返回这些字段的定义，如 entityType、fieldJobPoolGroup、dimDepart"),
+  }), args => getCrmObjectMetadata(args.apiKey, args.fields)),
 ];
 
 export async function callMcpTool(name: string, args: Record<string, unknown>): Promise<unknown> {
