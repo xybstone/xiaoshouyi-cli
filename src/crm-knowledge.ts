@@ -1,18 +1,12 @@
-// crm-knowledge — CRM 字段知识的运行时加载
-//
-// 字段元数据（describe 导出）不在仓库里，由使用方用本人账号自行生成：
-//   xsy crm sync          → 写入 ~/.xiaoshouyi/crm-metadata/
-// 这里只负责按需读取，读不到时给出明确指引，而不是静默失败。
-
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { z } from "zod";
+import { accountScopeHash } from "./auth/scope.js";
 
-/** 字段资料目录；可用 XSY_CRM_KNOWLEDGE_DIR 覆盖 */
 export function crmKnowledgeDir(): string {
-  const override = process.env.XSY_CRM_KNOWLEDGE_DIR;
-  if (override && override.trim()) return path.resolve(override.trim());
-  return path.join(os.homedir(), ".xiaoshouyi", "crm-metadata");
+  const override = process.env.XSY_CRM_KNOWLEDGE_DIR?.trim();
+  return override ? path.resolve(override) : path.join(os.homedir(), ".xiaoshouyi", "crm-metadata");
 }
 
 export const CRM_KNOWLEDGE_FILES = {
@@ -22,63 +16,97 @@ export const CRM_KNOWLEDGE_FILES = {
   guide: "CRM字段字典与分析映射.md",
 } as const;
 
-/** 缺失提示：报清目录、缺哪些文件、怎么生成 */
-function missingHint(dir: string, missing: string[]): Error {
-  return new Error(
-    [
-      `CRM 字段资料缺失：${missing.join("、")}`,
-      `查找目录：${dir}`,
-      "生成方式（需要本人 CRM 账号，导出的内容包含本人所在组织的字段定义）：",
-      "  xsy crm sync",
-      "或指定已有目录：",
-      "  export XSY_CRM_KNOWLEDGE_DIR=/path/to/crm-metadata",
-    ].join("\n"),
-  );
-}
+export const crmApiKey = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,255}$/);
+const choices = z.array(z.looseObject({})).nullish();
+export const describeSchema = z.looseObject({
+  apiKey: crmApiKey,
+  fields: z.array(z.looseObject({
+    apiKey: z.string().optional(), propertyname: z.string().optional(),
+    selectitem: choices, options: choices,
+  }).refine(field => crmApiKey.safeParse(field.apiKey ?? field.propertyname).success)).min(1),
+});
+const metadataSchema = z.array(z.object({ apiKey: crmApiKey, response: describeSchema })
+  .refine(entry => entry.apiKey === entry.response.apiKey));
+export type MetadataEntry = z.infer<typeof metadataSchema>[number];
 
-async function readIfExists(file: string): Promise<string | undefined> {
-  try {
-    return await fs.readFile(file, "utf8");
-  } catch {
-    return undefined;
+export async function readIfExists(file: string): Promise<string | undefined> {
+  try { return await fs.readFile(file, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
   }
 }
 
-/** 字段字典 + 枚举 + 分析映射；字典和枚举都缺才报错，部分缺失按可用内容返回 */
-export async function getCrmFieldDictionary(): Promise<unknown> {
-  const dir = crmKnowledgeDir();
+export async function knowledgeLocation(root = crmKnowledgeDir(), scope?: string) {
+  const account = scope ?? await accountScopeHash();
+  const directory = path.join(root, "scopes", account);
+  const pointer = path.join(directory, "current.json");
+  const raw = await readIfExists(pointer);
+  const snapshot = raw === undefined ? undefined : z.object({
+    scope: z.literal(account), version: z.uuid(), publishedAt: z.iso.datetime(),
+    objects: z.array(crmApiKey).min(1).refine(keys => new Set(keys).size === keys.length),
+  }).parse(JSON.parse(raw));
+  const versionDir = snapshot && path.join(directory, "versions", snapshot.version);
+  return { root, account, directory, pointer, snapshot, versionDir };
+}
+
+export function parseMetadata(raw: string, expected?: string[]): MetadataEntry[] {
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new Error("元数据 JSON 损坏，请重新同步"); }
+  const entries = metadataSchema.safeParse(value);
+  if (!entries.success || new Set(entries.data.map(entry => entry.apiKey)).size !== entries.data.length ||
+      (expected && (expected.length !== entries.data.length || expected.some((key, i) => entries.data[i].apiKey !== key))))
+    throw new Error("字段资料损坏或对象重复，请重新同步");
+  return entries.data;
+}
+
+function missingHint(): Error {
+  return new Error("当前账号的 CRM 字段资料缺失，请运行 xsy crm sync，技服工单另运行 xsy crm sync --tickets。旧版资料须核对来源后运行 xsy crm sync --migrate-legacy。");
+}
+
+export async function getCrmFieldDictionary(dictionaryOnly = false): Promise<unknown> {
+  const { directory, versionDir } = await knowledgeLocation();
+  if (dictionaryOnly) {
+    const raw = await readIfExists(path.join(directory, CRM_KNOWLEDGE_FILES.dictionary));
+    if (raw === undefined) throw new Error("当前账号尚未配置关键字段字典。可去掉 dictionaryOnly 读取已同步的关联和枚举。");
+    return { dictionary: JSON.parse(raw) };
+  }
   const [dictionary, relations, guide] = await Promise.all([
-    readIfExists(path.join(dir, CRM_KNOWLEDGE_FILES.dictionary)),
-    readIfExists(path.join(dir, CRM_KNOWLEDGE_FILES.relations)),
-    readIfExists(path.join(dir, CRM_KNOWLEDGE_FILES.guide)),
+    readIfExists(path.join(directory, CRM_KNOWLEDGE_FILES.dictionary)),
+    versionDir && readIfExists(path.join(versionDir, CRM_KNOWLEDGE_FILES.relations)),
+    readIfExists(path.join(directory, CRM_KNOWLEDGE_FILES.guide)),
   ]);
-
-  const missing = (
-    [
-      dictionary === undefined ? CRM_KNOWLEDGE_FILES.dictionary : null,
-      relations === undefined ? CRM_KNOWLEDGE_FILES.relations : null,
-    ] as Array<string | null>
-  ).filter((x): x is string => x !== null);
-
-  if (missing.length === 2) throw missingHint(dir, missing);
-
+  if (dictionary === undefined && relations === undefined) throw missingHint();
   return {
     dictionary: dictionary === undefined ? null : JSON.parse(dictionary),
     relations: relations === undefined ? null : JSON.parse(relations),
     guide: guide ?? null,
-    sourceDir: dir,
+    sourceDir: directory,
   };
 }
 
-/** 单个对象的字段元数据 */
-export async function getCrmObjectMetadata(apiKey: string): Promise<unknown> {
-  const dir = crmKnowledgeDir();
-  const file = path.join(dir, CRM_KNOWLEDGE_FILES.metadata);
-  const raw = await readIfExists(file);
-  if (raw === undefined) throw missingHint(dir, [CRM_KNOWLEDGE_FILES.metadata]);
+let cached: { file: string; entries: Promise<Map<string, MetadataEntry["response"]>> } | undefined;
 
-  const metadata = JSON.parse(raw) as Array<{ apiKey: string; response: unknown }>;
-  const found = metadata.find(item => item.apiKey === apiKey);
+export async function getCrmObjectMetadata(apiKey: string, fields?: string[]): Promise<unknown> {
+  if (!crmApiKey.safeParse(apiKey).success) throw new Error("无效 CRM 对象名");
+  const { versionDir, snapshot } = await knowledgeLocation();
+  if (!versionDir) throw missingHint();
+  const file = path.join(versionDir, CRM_KNOWLEDGE_FILES.metadata);
+  if (cached?.file !== file) {
+    const entries = readIfExists(file).then(raw => {
+      if (!raw) throw missingHint();
+      return new Map(parseMetadata(raw, snapshot?.objects).map(item => [item.apiKey, item.response]));
+    });
+    cached = { file, entries };
+    entries.catch(() => { if (cached?.entries === entries) cached = undefined; });
+  }
+  const found = (await cached.entries).get(apiKey);
   if (!found) throw new Error(`未知 CRM 对象: ${apiKey}`);
-  return found.response;
+  if (!fields) return structuredClone(found);
+  const wanted = new Set(fields);
+  const selected = found.fields.filter(f => wanted.has((f.apiKey ?? f.propertyname)!));
+  const present = new Set(selected.map(f => f.apiKey ?? f.propertyname));
+  const missing = [...wanted].filter(key => !present.has(key));
+  if (missing.length) throw new Error("当前对象的字段资料中未找到 " + missing.join(", "));
+  return { apiKey, fields: structuredClone(selected) };
 }

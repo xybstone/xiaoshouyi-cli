@@ -13,6 +13,8 @@
     "skill/**/*.md",
     "scripts/with-neocrm-session.mjs",
     "scripts/ticket-live-acceptance.mjs",
+    "scripts/analyze.py",
+    "scripts/requirements-analysis.txt",
     "!skill/references/crm/CRM字段字典与分析映射.md"
   ],
   "scripts": {
@@ -22,11 +24,13 @@
     "mcp:http": "node dist/mcp-http-server.js",
     "test": "vitest run",
     "test:unit": "vitest run tests/unit tests/contract",
-    "test:integration": "vitest run tests/integration/tickets",
+    "test:integration": "vitest run tests/integration",
+    "test:analysis": "python3 -B -m unittest discover -s tests/python",
+    "benchmark:sales": "node --expose-gc node_modules/vite-node/vite-node.mjs scripts/benchmark-sales.ts",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "test:smoke": "npm run build && node scripts/ticket-smoke.mjs",
-    "check": "npm run typecheck && npm test && npm run build && node scripts/ticket-smoke.mjs",
+    "test:smoke": "npm run build && node scripts/ticket-smoke.mjs && node scripts/cli-session-smoke.mjs",
+    "check": "npm run typecheck && npm test && npm run test:smoke",
     "prepublishOnly": "npm run build"
   },
   "keywords": [

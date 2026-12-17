@@ -2,6 +2,16 @@
 
 代码接入日期：2026-11-24。主对象为 fieldJob；serviceCase 不作为别名。CLI/MCP 共用查询、能力判断、prepare/execute 和私有操作账本。
 
+## 批量读取
+
+```sh
+xsy --fields id,status,priority ticket batch-get "$TICKET_ID,$OTHER_TICKET_ID" --include-context
+```
+
+MCP 可调用 `tickets_batch_get`，例如 `{"ids":["101","102"],"fields":["id","status"],"includeContext":true}`。一次传入 1 至 100 个 ID 字符串，按首次出现顺序去重。`totalSize` 为去重后的请求数，`count` 为实际返回数。`records` 与 `returnedIds` 一一对应，`unavailableIds` 合并列出不存在或当前不可见的工单。主表被拒绝、分页计数不一致或出现未请求的 ID 时整批失败。
+
+`--include-context` 会按客户 ID 去重，按需批量读取客户名称。`contextById[工单ID].account.coverage` 为 `verified` 时可读 `records`。`not_linked` 表示明确无关联，`unavailable` 表示未读取到名称，`unverified` 表示无法确认关联或当前契约不支持批量读取。资产和需要专用协议的关联请用单条 `ticket get --include-context` 核对。
+
 ## 实际交付与核验边界
 
 已实现结构化查询、详情、按需客户上下文、能力报告、时间线适配、动作执行框架、文件传输适配及 CLI/MCP。认证、HTTP、对象查询、输出和测试框架沿用现有模块。
@@ -32,7 +42,11 @@ report 的 server 模式仅允许对明确 fieldJob 更新 `problemReason__c`、
 
 本次远程测试单的最终状态、阶段、真实验收与未验收范围见仓库 `docs/fieldjob-live-verification-2026-11-27.md`。实际结果为状态9已解决、阶段4工单关闭、无当前任务，不将它改写成标准状态11。
 
-写请求只发送一次。收到有效 ID 后回读 ID、标题与初始状态；断连或未知响应保留 outcome_unknown，不自动创建第二张。执行退出码：0=回读验证成功，1=明确拒绝或未落地，2=结果不确定，3=已有回执但回读未完成；非零结果写 stderr，包含只读回查命令。
+内置创建收到有效 ID 后按提交字段回读。`checkedFields`、`unverifiedFields`、`mismatches` 分别标识已核对、未能读取和不一致的字段。关键字段不完整时保留待验证状态。引用种类要与目标字段匹配，提交前重新检查引用及候选资格。附件字段缺失或为 null 时阻止关联。上传回执用于核对名称和大小，远端内容需另行下载核验。
+
+批量导入推荐在 `ticket prepare` 传 `--idempotency-key '来源系统:事件号'`，MCP 对应 `idempotencyKey`。同一环境、账号和共享账本下，同一事件复用原计划，内容冲突会被拒绝。不同账本间无法依靠本地互斥或幂等键实现原子写入。同一动作的多套契约按业务类型区分，不允许范围重叠。
+
+写请求只发送一次。`ticket operation <ID> --reconcile` 仅回查。保存了有效创建回执时按新 ID 进行恢复。确认进程在持久化发送意图前退出且无任何提交证据时，旧计划终止为 `not_applied`。发送结果无法确认时保留 `outcome_unknown`，不自动创建第二张。执行退出码 0 表示核验成功，1 表示明确拒绝或未落地，2 表示结果不确定，3 表示已有回执但回读未完成。MCP 端读取 `businessOutcome` 和 `nextAction`，遇 `reconcile_without_resubmitting` 只查原操作。
 
 ## 构建与读取
 
@@ -74,6 +88,23 @@ xsy ticket service-report-preflight "$ticket_id" --template-name '通用派工�
 
 ## 契约配置
 
+### 连续查询与耗时诊断
+
+已经在原 NeoCRM 项目登录的 Linux 或 macOS 用户，可以提前加载依赖、核验身份和读取工单字段。用同一用户在其他终端设置相同的项目路径和配置即可复用。
+
+```sh
+export XSY_NEOCRM_PROJECT=/work/project/neocrm-cli-test
+xsy session start
+xsy session status
+xsy --debug --fields id,status,customItem62__c ticket search --size 1
+xsy session stop
+```
+
+- 会话只处理 `ticket search`、`get`、`batch-get`、`workflow` 和 `timeline`。`prepare`、`execute`、`capabilities` 和其他命令走独立进程。`XSY_CLI_SESSION=0` 可让单次查询也走独立进程。未启动会话时照常查询，已发送给会话的请求遇到断连会报错。
+- `--debug` 把诊断信息写入 stderr。`session` 为 `local` 表示复用，`direct` 表示独立执行。`processMs` 从启动当前 CLI 到输出诊断，`durationMs` 计命令处理时间。`authMs`、`upstreamMs` 分别累计认证与 CRM 请求耗时，并发时可能重叠。`authCacheHits`、`metadataHits` 记录本次调用命中次数。`session status` 只检查本地进程，实际权限以 CRM 查询结果为准。
+- 读取进程使用当前系统用户私有的 Unix 套接字，不开放网络端口。每次读取检查凭据文件及有效期，最多复用 30 秒的凭据检查结果和 60 秒的在线身份核验结果。近期有读取时，进程会在空闲时提前复核。字段定义默认复用 30 秒，设置 `XSY_TICKET_METADATA_TTL_MS=0` 可关闭。业务记录每次重新读取。
+- 会话按安装版本、Node.js 版本、项目路径、契约路径和缓存及并发配置隔离。使用独立的 `XSY_NEOCRM_PROJECT`，不能同时设置 `XSY_ACCESS_TOKEN`、`XSY_CRM_COOKIE` 或 `XSY_API_BASE_URL`。切换账号、修改配置或重新构建前，先用原配置停止会话，再用新配置启动。空闲一小时会自动退出。
+
 ### 复用现有 NeoCRM 登录态进行只读测试
 
 已批准的 `/work/project/neocrm-cli-test` 使用独立加密存储。持续 provider 调用它现有的认证库提供有效 Token 和 API origin；不实现另一套解密、不复制凭据、不改 HOME/XDG，也不写入本项目 .env 或其他认证目录。必要的刷新仍由原库在原隔离目录内完成。每代 Token 与定时服务器身份核验绑定账号、租户和环境，源账号切换后需重启进程并重新准备计划。
@@ -98,7 +129,7 @@ node scripts/with-neocrm-session.mjs /work/project/neocrm-cli-test \
 node scripts/with-neocrm-session.mjs /work/project/neocrm-cli-test --mcp
 ```
 
-该快速入口仅允许 search/get/capabilities/timeline/resolve 及 MCP，强制关闭工单写入并清空契约选择；其 --mcp 通过同一 provider 持续供给会话。需要自己的引用/read/动作契约时用原生 CLI/MCP。代理 CLI 的枚举标签数组与 REST 的数值须经元数据对应，不应直接比较 JSON 形状。代理调用的原始输出仍需按原 CLI 规则保存在批准的私有结果目录。
+该快速入口仅允许 search/get/batch-get/capabilities/timeline/resolve 及 MCP，强制关闭工单写入并清空契约选择。其 --mcp 通过同一 provider 持续供给会话。需要自己的引用/read/动作契约时用原生 CLI/MCP。代理 CLI 的枚举标签数组与 REST 的数值须经元数据对应，不应直接比较 JSON 形状。代理调用的原始输出仍需按原 CLI 规则保存在批准的私有结果目录。
 
 ```sh
 xsy --format raw ticket contract-schema > /tmp/fieldjob-contract.schema.json

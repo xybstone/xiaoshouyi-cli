@@ -1,171 +1,48 @@
-// 通用 CRUD 命令 — query / describe / get / create / update / delete
+import type { Command } from "commander";
+import { createObject, deleteObject, describeObject, getObject, queryObjects, updateObject } from "../services/object.service.js";
+import { buildListQuery, buildSearchQuery } from "../utils/index.js";
+import { businessAction, pageOptions, paged, parseData } from "./shared.js";
 
-import { Command } from "commander";
-import { withAuth } from "../middleware/auth-check.js";
-import { formatOutput } from "../api/format.js";
-import { classifyError } from "../api/errors.js";
-import {
-  describeObject,
-  getObject,
-  createObject,
-  updateObject,
-  deleteObject,
-  queryObjects,
-} from "../services/object.service.js";
-
-interface CrudOptions {
-  format: "json" | "table" | "raw";
-  fields?: string;
-  data?: string;
-  yes?: boolean;
-}
-
-function parseFields(opts: CrudOptions): string[] | undefined {
-  if (!opts.fields) return undefined;
-  return opts.fields.split(",").map((f) => f.trim()).filter(Boolean);
-}
-
-function parseData(opts: CrudOptions): Record<string, unknown> {
-  if (!opts.data) {
-    throw new Error("--data is required, e.g. --data '{\"name\":\"value\"}'");
+export function registerObjectCommands(parent: Command, key?: string, readCreateOnly = false) {
+  function objectCommand(name: string, description: string) {
+    const command = parent.command(name).description(description);
+    return key ? command : command.argument("<apiKey>", "对象 apiKey");
   }
-  return JSON.parse(opts.data);
+  objectCommand("get", "获取单条记录").argument("<id>", "记录 ID")
+    .action(businessAction((_, first, second) => getObject(key ?? first, key ? first : second)));
+  objectCommand("create", "创建记录").requiredOption("--data <json>", "记录数据 JSON")
+    .action(businessAction((opts, apiKey) => createObject(key ?? apiKey, parseData(opts)), "write"));
+  if (readCreateOnly) return;
+  objectCommand("update", "更新记录").argument("<id>", "记录 ID").requiredOption("--data <json>", "待更新字段 JSON")
+    .action(businessAction((opts, first, second) => updateObject(key ?? first, key ? first : second, parseData(opts)), "write"));
+  objectCommand("delete", "删除记录（不可逆，需 --yes）").argument("<id>", "记录 ID")
+    .action(businessAction((opts, first, second) => {
+      if (!opts.yes && !opts.dryRun) throw new Error("删除操作不可逆，请加 --yes 确认");
+      return deleteObject(key ?? first, key ? first : second);
+    }, "write"));
 }
 
-function handleError(err: unknown): void {
-  const errObj = classifyError(err);
-  console.log(JSON.stringify({ status: "error", message: errObj.message }));
-  process.exitCode = 1;
+export function registerListCommands(parent: Command, key: string, fields: string[], name: string) {
+  paged(parent.command("list").description("分页查询"))
+    .option("--sort <field>", `排序字段 id、${name} 或 createdAt`, "id")
+    .option("--order <asc|desc>", "排序方向", "desc")
+    .action(businessAction(opts => {
+      const { offset, size } = pageOptions(opts);
+      if (!["id", name, "createdAt"].includes(opts.sort ?? "")) throw new Error("无效的 --sort 排序字段");
+      if (opts.order !== "asc" && opts.order !== "desc") throw new Error("--order 必须为 asc 或 desc");
+      return queryObjects(buildListQuery(key, fields, { offset, size, order: `${opts.sort} ${opts.order}` }));
+    }, "query"));
+  paged(parent.command("search").description("名称前缀搜索").argument("<keyword>", "搜索关键词"))
+    .action(businessAction((opts, keyword) => {
+      const { offset, size } = pageOptions(opts);
+      return queryObjects(`${buildSearchQuery(key, fields, keyword, [name])} order by id desc limit ${offset},${size}`);
+    }, "query"));
 }
 
 export function registerCrudCommands(parent: Command): void {
-  // ---- xsy query "<SQL>" ----
-  parent
-    .command("query")
-    .description("SQL 查询")
-    .argument("<sql>", "SQL 查询语句")
-    .option("--format <format>", "输出格式", "json")
-    .option("--fields <fields>", "只输出指定字段")
-    .action(
-      withAuth(async (sql: string, opts: CrudOptions) => {
-        try {
-          const response = await queryObjects(sql);
-          const fields = parseFields(opts);
-          const output = formatOutput(response, { format: opts.format, fields });
-          console.log(output);
-        } catch (err) {
-          handleError(err);
-        }
-      })
-    );
-
-  // ---- xsy describe <apiKey> ----
-  parent
-    .command("describe")
-    .description("获取对象字段元数据")
-    .argument("<apiKey>", "对象 apiKey")
-    .option("--format <format>", "输出格式", "json")
-    .option("--fields <fields>", "只输出指定字段")
-    .action(
-      withAuth(async (apiKey: string, opts: CrudOptions) => {
-        try {
-          const response = await describeObject(apiKey);
-          const fields = parseFields(opts);
-          const output = formatOutput(response, { format: opts.format, fields });
-          console.log(output);
-        } catch (err) {
-          handleError(err);
-        }
-      })
-    );
-
-  // ---- xsy get <apiKey> <id> ----
-  parent
-    .command("get")
-    .description("获取单条记录")
-    .argument("<apiKey>", "对象 apiKey")
-    .argument("<id>", "记录 ID")
-    .option("--format <format>", "输出格式", "json")
-    .option("--fields <fields>", "只输出指定字段")
-    .action(
-      withAuth(async (apiKey: string, id: string, opts: CrudOptions) => {
-        try {
-          const response = await getObject(apiKey, id);
-          const fields = parseFields(opts);
-          const output = formatOutput(response, { format: opts.format, fields });
-          console.log(output);
-        } catch (err) {
-          handleError(err);
-        }
-      })
-    );
-
-  // ---- xsy create <apiKey> ----
-  parent
-    .command("create")
-    .description("创建记录")
-    .argument("<apiKey>", "对象 apiKey")
-    .requiredOption("--data <json>", "记录数据 JSON")
-    .option("--format <format>", "输出格式", "json")
-    .action(
-      withAuth(async (apiKey: string, opts: CrudOptions) => {
-        try {
-          const data = parseData(opts);
-          const response = await createObject(apiKey, data);
-          const output = formatOutput(response, { format: opts.format });
-          console.log(output);
-        } catch (err) {
-          handleError(err);
-        }
-      })
-    );
-
-  // ---- xsy update <apiKey> <id> ----
-  parent
-    .command("update")
-    .description("更新记录")
-    .argument("<apiKey>", "对象 apiKey")
-    .argument("<id>", "记录 ID")
-    .requiredOption("--data <json>", "待更新字段 JSON")
-    .option("--format <format>", "输出格式", "json")
-    .action(
-      withAuth(async (apiKey: string, id: string, opts: CrudOptions) => {
-        try {
-          const data = parseData(opts);
-          const response = await updateObject(apiKey, id, data);
-          const output = formatOutput(response, { format: opts.format });
-          console.log(output);
-        } catch (err) {
-          handleError(err);
-        }
-      })
-    );
-
-  // ---- xsy delete <apiKey> <id> ----
-  parent
-    .command("delete")
-    .description("删除记录（不可逆）")
-    .argument("<apiKey>", "对象 apiKey")
-    .argument("<id>", "记录 ID")
-    .option("-y, --yes", "确认删除（必须提供）")
-    .option("--format <format>", "输出格式", "json")
-    .action(
-      withAuth(async (apiKey: string, id: string, opts: CrudOptions) => {
-        if (!opts.yes) {
-          console.log(JSON.stringify({
-            status: "error",
-            message: `危险操作：将删除 ${apiKey}/${id}，请加 --yes 确认`,
-          }));
-          process.exitCode = 1;
-          return;
-        }
-        try {
-          const response = await deleteObject(apiKey, id);
-          const output = formatOutput(response, { format: opts.format });
-          console.log(output);
-        } catch (err) {
-          handleError(err);
-        }
-      })
-    );
+  parent.command("query").description("SQL 查询").argument("<sql>", "SQL 查询语句")
+    .action(businessAction((_, sql) => queryObjects(sql), "query"));
+  parent.command("describe").description("获取对象字段元数据").argument("<apiKey>", "对象 apiKey")
+    .action(businessAction((_, key) => describeObject(key), "describe"));
+  registerObjectCommands(parent);
 }

@@ -1,7 +1,8 @@
 // 凭据存储抽象 — macOS Keychain（优先） + 文件（兜底）
 
 import { execSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync, unlinkSync, existsSync } from "node:fs";
+import { closeSync, constants, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, unlinkSync, existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { AuthState } from "../types/index.js";
 import { AUTH_FILE } from "../config.js";
@@ -9,6 +10,7 @@ import { AUTH_FILE } from "../config.js";
 // ---- 抽象接口 ----
 
 export interface AuthStorage {
+  readonly lockDirectory?: string;
   read(): AuthState | null;
   write(state: AuthState): void;
   delete(): void;
@@ -33,6 +35,7 @@ function keychainAvailable(): boolean {
 }
 
 export class KeychainStorage implements AuthStorage {
+  readonly lockDirectory = `${AUTH_FILE}.lock`;
   read(): AuthState | null {
     if (!keychainAvailable()) return null;
     try {
@@ -71,28 +74,46 @@ export class KeychainStorage implements AuthStorage {
 // ---- 文件存储实现（兜底 / CI 环境） ----
 
 export class FileStorage implements AuthStorage {
+  constructor(private readonly file = AUTH_FILE) {}
+
+  get lockDirectory(): string { return `${this.file}.lock`; }
+
   read(): AuthState | null {
     try {
-      if (!existsSync(AUTH_FILE)) return null;
-      const raw = readFileSync(AUTH_FILE, "utf-8");
-      return JSON.parse(raw) as AuthState;
+      const handle = openSync(this.file, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try { return JSON.parse(readFileSync(handle, "utf8")) as AuthState; }
+      finally { closeSync(handle); }
     } catch {
       return null;
     }
   }
 
   write(state: AuthState): void {
-    mkdirSync(path.dirname(AUTH_FILE), { recursive: true });
-    writeFileSync(AUTH_FILE, JSON.stringify(state, null, 2), {
-      mode: 0o600,
-      encoding: "utf-8",
-    });
+    const directory = path.dirname(this.file);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const temporary = path.join(directory, `.${randomUUID()}.tmp`);
+    const handle = openSync(temporary, "wx", 0o600);
+    try {
+      try {
+        writeFileSync(handle, JSON.stringify(state));
+        fsyncSync(handle);
+      } finally { closeSync(handle); }
+      renameSync(temporary, this.file);
+      if (process.platform !== "win32") {
+        const parent = openSync(directory, "r");
+        try { fsyncSync(parent); } finally { closeSync(parent); }
+      }
+    } finally {
+      if (existsSync(temporary)) unlinkSync(temporary);
+    }
   }
 
   delete(): void {
     try {
-      if (existsSync(AUTH_FILE)) unlinkSync(AUTH_FILE);
-    } catch { /* ignore */ }
+      unlinkSync(this.file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
 }
 

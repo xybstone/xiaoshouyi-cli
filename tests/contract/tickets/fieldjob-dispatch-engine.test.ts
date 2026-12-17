@@ -135,7 +135,7 @@ describe("fieldJob self-assignment through the production execution engine", () 
   it("does not combine different serviceTeam rows into a fabricated match", async () => {
     const s = setup(); const send = respond(accepted(), () => {
       record.assigner = 4;
-      team = [{ id: "90", fieldJobId: 1, engineerId: 8, teamRole: 1 }, { id: "91", fieldJobId: 1, engineerId: 4, teamRole: 2 }];
+      team = [{ id: "91", fieldJobId: 1, engineerId: 4, teamRole: 2 }, { id: "90", fieldJobId: 1, engineerId: 8, teamRole: 1 }];
     });
     const plan = await prepare(s.actions);
     const result = await s.actions.execute(plan.planId, confirmation(plan));

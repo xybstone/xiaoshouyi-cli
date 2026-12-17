@@ -41,7 +41,7 @@ beforeEach(() => {
 afterEach(() => { resetApiClient(); vi.unstubAllEnvs(); });
 
 describe("生产后端的显式记录条件", () => {
-  it("能力查询合并多个动作的元数据，下一条命令仍重新读取", async () => {
+  it("能力查询合并多个动作的元数据和记录，下一条命令仍重新读取", async () => {
     const definition = registry().config;
     const r = new ContractRegistry({ ...definition, actions: ["submit", "close", "worklog", "report"].map((action) => ({
       ...definition.actions[0], action,
@@ -51,10 +51,11 @@ describe("生产后端的显式记录条件", () => {
     const service = new TicketService(new CrmTicketBackend(r), r);
     await service.capabilities({ id: "1", refresh: true });
     expect(mocks.describe).toHaveBeenCalledTimes(1);
-    expect(mocks.query).toHaveBeenCalledTimes(5);
+    expect(mocks.query).toHaveBeenCalledTimes(1);
+    expect(mocks.query.mock.calls[0][0]).toContain("phase__c");
     await service.capabilities({ id: "1" });
     expect(mocks.describe).toHaveBeenCalledTimes(2);
-    expect(mocks.query).toHaveBeenCalledTimes(10);
+    expect(mocks.query).toHaveBeenCalledTimes(2);
     expect(adapter).not.toHaveBeenCalled();
   });
   it("条件字段自动加入读取，匹配后才进行真实权限探测", async () => {

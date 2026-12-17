@@ -1,5 +1,6 @@
 import { Command } from "commander";
-import { input as promptInput } from "@inquirer/prompts";
+import { ticketReadTool } from "./ticket-read-tool.js";
+import { withReadTimings } from "../middleware/cli-policy.js";
 import {
   createTicketService,
   operationSummary,
@@ -21,6 +22,10 @@ import {
   type RecordData,
 } from "../tickets/types.js";
 
+async function promptInput(options: { message: string }) {
+  const { input } = await import("@inquirer/prompts");
+  return input(options);
+}
 function opts(command: Command): RecordData {
   return command.optsWithGlobals() as RecordData;
 }
@@ -98,34 +103,33 @@ async function run(
       process.exitCode = rejected ? 1 : pending ? 3 : 2;
       return;
     }
-    const o = opts(command);
-    console.log(
-      formatOutput(
-        { code: 200, msg: "操作成功", result },
-        {
-          format:
-            o.format === "table" || o.format === "raw" ? o.format : "json",
-          fields: fields(o.fields),
-        },
-      ),
-    );
+    console.log(formatTicketResult(command, result));
   } catch (error) {
-    const e = classifyError(error);
-    console.error(
-      JSON.stringify({
-        status: "error",
-        code: error instanceof TicketError ? error.code : e.name,
-        message: e.message,
-        details: error instanceof TicketError ? error.details : undefined,
-      }),
-    );
+    console.error(formatTicketError(error));
     process.exitCode = 1;
   }
 }
-export function registerTicketCommands(parent: Command): void {
-  const ticket = parent
-    .command("ticket")
-    .description("fieldJob 技服工单查询与已核验生命周期动作");
+export function formatTicketResult(command: Command, result: unknown) {
+  const o = opts(command);
+  return formatOutput({ code: 200, msg: "操作成功", result }, {
+    format: o.format === "table" || o.format === "raw" ? o.format : "json",
+    // The service projects rows. Re-projecting JSON would drop context and page metadata.
+    fields: o.format === "table" && (command.name() === "search" ||
+      (command.name() === "get" && !o.includeContext)) ? fields(o.fields) : undefined,
+  });
+}
+export function formatTicketError(error: unknown) {
+  const e = classifyError(error);
+  return JSON.stringify({
+    status: "error",
+    code: error instanceof TicketError ? error.code : e.name,
+    message: e.message,
+    details: error instanceof TicketError ? error.details : undefined,
+  });
+}
+
+// Only the following bounded reads are registered in the local session.
+export function registerTicketReads(ticket: Command, run: (command: Command, fn: () => Promise<unknown>) => Promise<void>) {
   ticket
     .command("search")
     .description("受控分页检索工单")
@@ -178,17 +182,16 @@ export function registerTicketCommands(parent: Command): void {
       ),
     );
   ticket
-    .command("capabilities")
-    .description("默认离线报告；指定 ID 时核验记录读取与已登记动作")
-    .argument("[id]")
-    .option("--refresh", "刷新实际元数据")
-    .action(async (id: string | undefined, _local, command: Command) =>
-      run(command, () =>
-        ticketService(command).capabilities({
-          id,
-          refresh: opts(command).refresh === true,
-        }),
-      ),
+    .command("batch-get")
+    .description("按 ID 批量读取工单，去重后按传入顺序返回，缺失或不可见的 ID 单独列出")
+    .argument("<ids>", "1 至 100 个工单 ID，以逗号分隔")
+    .option("--include-context", "按工单关联批量读取客户名称")
+    .action(async (ids: string, _local, command: Command) =>
+      run(command, () => ticketService(command).batchGet({
+        ids: ids.split(",").map((id) => id.trim()),
+        fields: fields(opts(command).fields),
+        includeContext: opts(command).includeContext === true,
+      })),
     );
   ticket
     .command("workflow")
@@ -210,6 +213,29 @@ export function registerTicketCommands(parent: Command): void {
           Number(opts(command).page),
           Number(opts(command).size),
         ),
+      ),
+    );
+}
+
+export function registerTicketCommands(parent: Command): void {
+  const ticket = parent
+    .command("ticket")
+    .description("fieldJob 技服工单查询与已核验生命周期动作");
+  registerTicketReads(ticket, (command, fn) => {
+    const tool = opts(command).debug === true && ticketReadTool(command.name());
+    return run(command, tool ? () => withReadTimings(command, tool, new AbortController().signal, fn) : fn);
+  });
+  ticket
+    .command("capabilities")
+    .description("默认离线报告；指定 ID 时核验记录读取与已登记动作")
+    .argument("[id]")
+    .option("--refresh", "刷新实际元数据")
+    .action(async (id: string | undefined, _local, command: Command) =>
+      run(command, () =>
+        ticketService(command).capabilities({
+          id,
+          refresh: opts(command).refresh === true,
+        }),
       ),
     );
   ticket
@@ -248,6 +274,7 @@ export function registerTicketCommands(parent: Command): void {
     .option("--id <id>", "目标工单")
     .option("--data <json>", "已核验动作输入", "{}")
     .option("--references <json>", "明确字段及引用选择的绑定数组；多候选阻止准备")
+    .option("--idempotency-key <key>", "同一账号下的唯一业务事件号，例如 来源系统:事件号。相同请求复用原操作")
     .option("--file <path>", "上传文件，仅绑定哈希")
     .option("--ttl <seconds>", "计划有效期，30至3600秒", "300")
     .action(async (action: string, _local, command: Command) =>
@@ -258,6 +285,7 @@ export function registerTicketCommands(parent: Command): void {
         return ticketService(command).prepare({
           action,
           id: o.id,
+          idempotencyKey: o.idempotencyKey,
           input: data,
           references: arrayJson(o.references),
           ttlSeconds: Number(o.ttl),

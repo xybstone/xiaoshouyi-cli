@@ -3,7 +3,9 @@
 import axios, { type AxiosInstance, type AxiosError, type InternalAxiosRequestConfig } from "axios";
 import { getAuthManager } from "../auth/manager.js";
 import { DEFAULT_TIMEOUT } from "../config.js";
-import { AuthError } from "./errors.js";
+import { AuthError, classifyAuthError } from "./errors.js";
+import { budgetAdapter, observeResponse, readSignal } from "./budget.js";
+import { cliTimeout, previewWrite } from "../middleware/cli-policy.js";
 
 // 可重试的请求标记 — 避免无限循环
 interface RetryableConfig extends InternalAxiosRequestConfig {
@@ -12,7 +14,7 @@ interface RetryableConfig extends InternalAxiosRequestConfig {
 
 // 工单业务写入不能在收到 401 后由底层自动重放。
 declare module "axios" {
-  interface AxiosRequestConfig { xsyReplay?: "read" | "never"; }
+  interface AxiosRequestConfig { xsyReplay?: "read" | "never"; xsyExpiresAt?: number; }
 }
 
 let apiClient: AxiosInstance | null = null;
@@ -22,6 +24,7 @@ export function getApiClient(): AxiosInstance {
 
   const client = axios.create({
     timeout: DEFAULT_TIMEOUT,
+    maxContentLength: 20 * 1024 * 1024,
     headers: {
       "Content-Type": "application/json",
     },
@@ -29,8 +32,14 @@ export function getApiClient(): AxiosInstance {
 
   // ---- 请求拦截器：注入 Authorization header ----
   client.interceptors.request.use(async (config) => {
+    const read = config.xsyReplay !== "never" && (config.xsyReplay === "read" || ["get", "head"].includes(String(config.method).toLowerCase()));
+    if (!read && previewWrite({})) throw new Error("--dry-run 禁止发送业务写请求");
+    const signal = read ? readSignal() : undefined;
+    signal?.throwIfAborted();
+    if (config.timeout === DEFAULT_TIMEOUT) config.timeout = cliTimeout();
     const manager = getAuthManager();
     const token = await manager.getToken();
+    if (!token) throw new AuthError("未登录或当前凭据已失效，未发送 CRM 请求");
     // 动态设置 baseURL：优先环境变量 > auth state 中的租户 API 地址
     const sessionBase = manager.getApiBaseUrl();
     const isolated = !!process.env.XSY_NEOCRM_PROJECT;
@@ -47,14 +56,17 @@ export function getApiClient(): AxiosInstance {
         if (target.protocol !== "https:" || target.origin !== origin || target.username || target.password)
           throw new Error();
       } catch {
-        throw new AuthError("请求地址与 NeoCRM 会话环境不一致；未发送凭据。");
+        throw new AuthError("请求地址与 NeoCRM 会话环境不一致；未发送凭据。", "AUTH_SCOPE_CHANGED");
       }
       // Never let a redirect forward the isolated bearer token to another host.
       config.maxRedirects = 0;
     }
     const baseUrl = isolated ? sessionBase : process.env.XSY_API_BASE_URL || sessionBase;
     config.baseURL = baseUrl;
-    if (token) config.headers.Authorization = `Bearer ${token}`;
+    config.headers.Authorization = `Bearer ${token}`;
+    if (!read) config.maxRedirects=0;
+    if (signal) config.signal=config.signal instanceof AbortSignal ? AbortSignal.any([config.signal,signal]) : signal;
+    config.adapter=budgetAdapter(axios.getAdapter(config.adapter!),read);
 
     return config;
   });
@@ -74,7 +86,8 @@ export function getApiClient(): AxiosInstance {
       const token = await manager.getToken();
       if (!token) throw new AuthError();
       config.headers.Authorization = `Bearer ${token}`;
-    } catch {
+    } catch (error) {
+      if (process.env.XSY_NEOCRM_PROJECT || error instanceof AuthError) throw classifyAuthError(error);
       // A failed refresh must not delete credentials, especially on a network error.
       throw new AuthError("Token 刷新或身份复核失败，请验证当前凭据来源；没有切换账号或清除凭据。");
     }
@@ -86,6 +99,7 @@ export function getApiClient(): AxiosInstance {
       // Preserve the same single-refresh rule for that fulfilled-response path.
       const config = response.config as RetryableConfig;
       if (response.status === 401 && mayRetry(config)) return refreshRead(config);
+      observeResponse(response.data);
       return response;
     },
     async (error: AxiosError) => {

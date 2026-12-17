@@ -5,12 +5,19 @@ import { classifyError } from "../api/errors.js";
 import type { ApiResponse, DescribeResult, QueryResult } from "../types/index.js";
 import { API_OBJECTS_PREFIX, DESCRIBE_PREFIX, QUERY_PATH } from "../config.js";
 import { guardObjectWrite } from "../tickets/guard.js";
+import { previewWrite } from "../middleware/cli-policy.js";
+
+function validateTarget(apiKey: string, id?: string): void {
+  if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(apiKey)) throw new Error("无效对象 API Key");
+  if (id !== undefined && !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("无效记录 ID");
+}
 
 // 获取对象字段元数据
 export async function describeObject(
   apiKey: string,
   options: {timeout?:number} = {},
 ): Promise<ApiResponse<DescribeResult>> {
+  validateTarget(apiKey);
   try {
     const client = getApiClient();
     const response = await client.get<ApiResponse<DescribeResult>>(
@@ -27,6 +34,7 @@ export async function getObject(
   apiKey: string,
   id: string
 ): Promise<ApiResponse> {
+  validateTarget(apiKey, id);
   try {
     const client = getApiClient();
     const response = await client.get<ApiResponse>(
@@ -44,11 +52,13 @@ export async function createObject(
   data: Record<string, unknown>
 ): Promise<ApiResponse> {
   guardObjectWrite(apiKey);
+  const preview = previewWrite({ method: "POST", apiKey, payload: { data } });
+  if (preview) return preview;
   try {
     const client = getApiClient();
     const response = await client.post<ApiResponse>(
       `${API_OBJECTS_PREFIX}/${apiKey}`,
-      { data }
+      { data }, { xsyReplay: "never", maxRedirects: 0 }
     );
     return response.data;
   } catch (err) {
@@ -63,11 +73,14 @@ export async function updateObject(
   data: Record<string, unknown>
 ): Promise<ApiResponse> {
   guardObjectWrite(apiKey);
+  validateTarget(apiKey, id);
+  const preview = previewWrite({ method: "PATCH", apiKey, id, payload: { data } });
+  if (preview) return preview;
   try {
     const client = getApiClient();
     const response = await client.patch<ApiResponse>(
       `${API_OBJECTS_PREFIX}/${apiKey}/${id}`,
-      { data }
+      { data }, { xsyReplay: "never", maxRedirects: 0 }
     );
     return response.data;
   } catch (err) {
@@ -81,10 +94,13 @@ export async function deleteObject(
   id: string
 ): Promise<ApiResponse> {
   guardObjectWrite(apiKey);
+  validateTarget(apiKey, id);
+  const preview = previewWrite({ method: "DELETE", apiKey, id });
+  if (preview) return preview;
   try {
     const client = getApiClient();
     const response = await client.delete<ApiResponse>(
-      `${API_OBJECTS_PREFIX}/${apiKey}/${id}`
+      `${API_OBJECTS_PREFIX}/${apiKey}/${id}`, { xsyReplay: "never", maxRedirects: 0 }
     );
     return response.data;
   } catch (err) {

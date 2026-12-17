@@ -88,10 +88,18 @@ export const searchSchema = z
   })
   .strict();
 export type SearchInput = z.input<typeof searchSchema>;
+export const batchIdSchema = idSchema.max(40);
+export const batchGetSchema = z.strictObject({
+  ids: z.array(batchIdSchema).min(1).max(100),
+  fields: searchSchema.shape.fields,
+  includeContext: z.boolean().default(false),
+});
+export type BatchGetInput = z.input<typeof batchGetSchema>;
 export const prepareSchema = z
   .object({
     action: actionSchema,
     id: idSchema.optional(),
+    idempotencyKey: z.string().trim().min(1).max(200).regex(/^[^\u0000-\u001f\u007f]+$/).optional(),
     input: z.record(z.string(), z.unknown()).default({}),
     ttlSeconds: z.number().int().min(30).max(3600).default(300),
   })
@@ -230,6 +238,8 @@ export interface TicketPlan {
   planId: string;
   operationId: string;
   contextKey: string;
+  requestHash?: string;
+  referenceBindings?: import("./references.js").ReferenceBinding[];
   action: TicketAction;
   targetId?: string;
   contractVersion: string;
@@ -254,6 +264,10 @@ export interface Submission {
 export interface VerificationResult {
   status: "verified" | "partial" | "pending";
   checks: Array<{ field: string; matched: boolean }>;
+  checkedFields?: string[];
+  unverifiedFields?: string[];
+  mismatches?: string[];
+  incompleteSources?: string[];
 }
 export interface RecoveryResult {
   status: "matched" | "not_found" | "ambiguous" | "unavailable";
@@ -312,7 +326,7 @@ export interface TicketBackend {
     id: string | undefined,
     input: RecordData,
   ): Promise<Inspection>;
-  submit(contract: ActionContract, plan: TicketPlan): Promise<Submission>;
+  submit(contract: ActionContract, plan: TicketPlan, expiresAtMs?: number): Promise<Submission>;
   verify(
     contract: ActionContract,
     plan: TicketPlan,

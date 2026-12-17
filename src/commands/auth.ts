@@ -1,7 +1,6 @@
 // auth 子命令实现
 
 import { Command } from "commander";
-import { input, password as passwordPrompt } from "@inquirer/prompts";
 import { getAuthManager } from "../auth/manager.js";
 import type { AuthConfig } from "../types/index.js";
 
@@ -18,6 +17,7 @@ export function registerAuthCommands(parent: Command): void {
     .description("交互式输入凭据完成登录")
     .action(async () => {
       try {
+        const { input, password: passwordPrompt } = await import("@inquirer/prompts");
         const clientId = process.env.XSY_CLIENT_ID
           || await input({ message: "Client ID:" });
         const clientSecret = process.env.XSY_CLIENT_SECRET

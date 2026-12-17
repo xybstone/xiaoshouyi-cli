@@ -38,9 +38,10 @@ describe("MCP 工单确认", () => {
   });
   it("校验与计划绑定的宿主签名", () => {
     vi.stubEnv("XSY_TICKET_APPROVAL_SECRET", secret);
-    expect(verifyHostApproval(approval(), id, fingerprint)).toMatchObject({
+    const expiresAt = new Date(Date.now() + 10000).toISOString();
+    expect(verifyHostApproval(approval({ expiresAt }), id, fingerprint)).toMatchObject({
       source: "host",
-      fingerprint,
+      fingerprint, expiresAt,
     });
   });
   it("拒绝篡改、其他目标和过期确认", () => {

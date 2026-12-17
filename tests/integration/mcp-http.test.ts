@@ -58,8 +58,12 @@ describe("official MCP client over real loopback Streamable HTTP, synthetic tool
     const client = await connect(await start());
     expect(client.getServerVersion()?.name).toBe("xsy-sales");
     const tools = (await client.listTools()).tools;
-    expect(tools).toHaveLength(19);
-    expect(tools.filter(tool => tool.name.startsWith("tickets_"))).toHaveLength(11);
+    expect(tools).toHaveLength(20);
+    expect(tools.filter(tool => tool.name.startsWith("tickets_"))).toHaveLength(12);
+    expect(tools.find(tool => tool.name === "tickets_batch_get")).toMatchObject({
+      annotations: { readOnlyHint: true, destructiveHint: false },
+      inputSchema: { required: ["ids"], properties: { ids: { minItems: 1, maxItems: 100 } } },
+    });
     expect(tools.some(tool => ["tickets_execute", "tickets_operation_review"].includes(tool.name))).toBe(false);
     const result = await client.callTool({ name: "tickets_capabilities", arguments: {} });
     expect(result.isError).not.toBe(true);
@@ -92,7 +96,8 @@ describe("official MCP client over real loopback Streamable HTTP, synthetic tool
     const url = await start();
     const connected = await Promise.all([connect(url), connect(url)]);
     const lists = await Promise.all(connected.map(client => client.listTools()));
-    expect(lists.map(list => list.tools.length)).toEqual([19, 19]);
+    expect(lists[0].tools).toEqual(lists[1].tools);
+    expect(lists[0].tools.some(tool => tool.name === "tickets_batch_get")).toBe(true);
   });
   it("requires the service token on health and MCP when configured", async () => {
     const token = "synthetic-http-access-token-32-bytes-minimum";
@@ -100,7 +105,7 @@ describe("official MCP client over real loopback Streamable HTTP, synthetic tool
     expect((await fetch(url + "/health")).status).toBe(401);
     expect((await fetch(url + "/health", { headers: { Authorization: "Bearer invalid" } })).status).toBe(401);
     const client = await connect(url, token);
-    expect((await client.listTools()).tools).toHaveLength(19);
+    expect((await client.listTools()).tools.some(tool => tool.name === "tickets_search")).toBe(true);
   });
   it("rejects foreign and null browser origins before tools are called", async () => {
     const url = await start();

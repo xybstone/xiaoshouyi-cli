@@ -163,7 +163,7 @@ class FakeBackend implements TicketBackend {
       formVersion: this.formVersion,
     };
   }
-  async submit(c: ActionContract, _plan: TicketPlan) {
+  async submit(c: ActionContract, _plan: TicketPlan, _expiresAtMs?: number) {
     this.sends++;
     this.record.status = c.action;
     if (c.action === "create") this.record.id = "2";
@@ -201,8 +201,8 @@ function setup(contracts: ActionContract[] = ACTIONS.map(contract)) {
     backend,
     store,
     actions,
-    tick: () => {
-      clock += 3601 * 1000;
+    tick: (ms = 3601 * 1000) => {
+      clock += ms;
     },
   };
 }
@@ -420,6 +420,143 @@ describe("契约与通用入口保护", () => {
 });
 
 describe("不可变计划与执行保障", () => {
+  it("同一来源事件并发准备、写入后断连、重启后重试始终对应同一操作", async () => {
+    const s = setup();
+    const open = () => new TicketActions(s.backend, s.registry, new OperationStore(s.store.directory), s.actions.now);
+    const request = { action: "create", input: { name: "synthetic", entityType: "2" }, idempotencyKey: "upstream:synthetic-123" };
+    const prepared = await Promise.all(Array.from({ length: 6 }, () => open().prepare(request)));
+    const plans = prepared.flatMap((result) => result.status === "ready" ? [result] : []);
+    expect(plans).toHaveLength(6);
+    expect(plans.filter((result) => result.reused)).toHaveLength(5);
+    const { plan } = plans[0];
+    expect(plans.every((result) => result.plan.fingerprint === plan.fingerprint)).toBe(true);
+    expect(JSON.stringify(plan)).not.toContain(request.idempotencyKey);
+    s.backend.failure = "ECONNRESET";
+    expect((await open().execute(plan.planId, confirm(plan))).state).toBe("outcome_unknown");
+    s.backend.allowed = "denied";
+    s.tick();
+    const repeated = await open().prepare({ ...request, ttlSeconds: 3600, input: { entityType: "2", name: "synthetic" } });
+    expect(repeated).toMatchObject({ reused: true, state: "outcome_unknown", plan: { planId: plan.planId, expiresAt: plan.expiresAt } });
+    expect((await open().execute(plan.planId, confirm(plan))).state).toBe("outcome_unknown");
+    expect(s.backend.sends).toBe(1);
+    await expect(open().prepare({ ...request, input: { name: "different" } })).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+    await expect(open().prepare({ action: "close", id: "1", idempotencyKey: request.idempotencyKey })).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+  });
+  it("同一来源事件号按身份隔离，无事件号的同名工单不会误去重", async () => {
+    const s = setup();
+    const request = { action: "create", idempotencyKey: "synthetic:event" };
+    const first = await s.actions.prepare(request);
+    s.backend.key = "another";
+    const second = await s.actions.prepare(request);
+    if (first.status !== "ready" || second.status !== "ready") throw new Error("expected ready");
+    expect(second.plan.operationId).not.toBe(first.plan.operationId);
+    expect((await ready(s, "create")).operationId).not.toBe((await ready(s, "create")).operationId);
+  });
+  it("重复准备不能给未执行的过期计划续期", async () => {
+    const s = setup();
+    const request = { action: "create", idempotencyKey: "synthetic:expired", ttlSeconds: 30 };
+    const result = await s.actions.prepare(request);
+    if (result.status !== "ready") throw new Error("expected ready");
+    s.tick(30000);
+    await expect(s.actions.prepare({ ...request, ttlSeconds: 3600 })).rejects.toMatchObject({
+      code: "PLAN_EXPIRED", details: { operationId: result.plan.operationId },
+    });
+    expect(s.backend.sends).toBe(0);
+  });
+  it("附件内容变化后无法复用旧事件号", async () => {
+    const c = contract("attachment_upload");
+    c.fields.filePath = { type: "string", required: true };
+    c.request!.encoding = "multipart";
+    c.request!.fileField = "file";
+    const s = setup([c]);
+    const filePath = path.join(directory(), "synthetic.txt");
+    const request = { action: "attachment_upload", id: "1", input: { filePath }, idempotencyKey: "synthetic:file" };
+    writeFileSync(filePath, "old");
+    await s.actions.prepare(request);
+    writeFileSync(filePath, "new");
+    await expect(s.actions.prepare(request)).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+    expect(s.backend.sends).toBe(0);
+  });
+  it("同一工单两个不同计划竞争时只允许一个执行，后续执行仍需校验快照", async () => {
+    const s = setup();
+    const a = await ready(s, "close"), b = await ready(s, "resolve");
+    const other = new TicketActions(s.backend, s.registry, new OperationStore(s.store.directory), s.actions.now);
+    const attempts = await Promise.allSettled([
+      s.actions.execute(a.planId, confirm(a)), other.execute(b.planId, confirm(b)),
+    ]);
+    expect(attempts.filter((v) => v.status === "fulfilled")).toHaveLength(1);
+    expect(attempts.find((v) => v.status === "rejected")).toMatchObject({ reason: { code: "OPERATION_BUSY" } });
+    const loser = attempts[0].status === "rejected" ? a : b;
+    await expect(other.execute(loser.planId, confirm(loser))).rejects.toMatchObject({ code: "PLAN_STALE" });
+    expect(s.backend.sends).toBe(1);
+  });
+  it.each(["plan", "host"])("执行复查中 %s 过期时不会写入或消耗执行资格", async (expiry) => {
+    const s = setup();
+    const result = await s.actions.prepare({ action: "close", id: "1", ttlSeconds: expiry === "plan" ? 30 : 300 });
+    if (result.status !== "ready") throw new Error("expected ready");
+    const { plan } = result;
+    s.tick(29900);
+    const inspect = s.backend.inspect.bind(s.backend);
+    s.backend.inspect = async (...args) => { s.tick(500); return inspect(...args); };
+    const confirmation = expiry === "host" ? {
+      ...confirm(plan), source: "host" as const, expiresAt: new Date(Date.parse(plan.createdAt) + 30000).toISOString(),
+    } : confirm(plan);
+    await expect(s.actions.execute(plan.planId, confirmation)).rejects.toMatchObject({ code: "PLAN_EXPIRED" });
+    expect(s.backend.sends).toBe(0);
+    expect(s.store.read(plan.planId).state).toBe("prepared");
+  });
+  it("落盘 dispatching 期间到期，提交前停止，留下明确未提交终态", async () => {
+    const s = setup(), plan = await ready(s);
+    const persist = s.store.persist.bind(s.store);
+    s.store.persist = async (op) => { await persist(op); if (op.state === "dispatching") s.tick(); };
+    const result = await s.actions.execute(plan.planId, confirm(plan));
+    expect(result).toMatchObject({ state: "not_applied", errorCode: "PLAN_EXPIRED" });
+    expect(s.backend.sends).toBe(0);
+    expect(s.store.read(plan.planId).state).toBe("not_applied");
+  });
+  it.each(["QUEUE_FULL", "PLAN_EXPIRED"])("发送层 %s 明确未提交，使用最早确认截止时间", async (code) => {
+    const s = setup(), plan = await ready(s);
+    const approvalEnd = Date.parse(plan.createdAt) + 15000;
+    let propagated: number | undefined;
+    s.backend.submit = async (_contract, _plan, expiry) => {
+      propagated = expiry;
+      throw Object.assign(new Error("failed before send"), { code });
+    };
+    const result = await s.actions.execute(plan.planId, { ...confirm(plan), source: "host", expiresAt: new Date(approvalEnd).toISOString() });
+    expect(propagated).toBe(approvalEnd);
+    expect(result).toMatchObject({ state: "not_applied", errorCode: code });
+    expect(s.store.read(plan.planId).state).toBe("not_applied");
+  });
+  it("发送前退出的死进程留下 prepared，回查明确终止旧计划并保留锁证据", async () => {
+    const s = setup(), plan = await ready(s);
+    const lock = path.join(s.store.directory, `${plan.planId}.lock`);
+    const content = JSON.stringify({ pid: 2147483647 });
+    writeFileSync(lock, content);
+    await expect(s.actions.execute(plan.planId, confirm(plan))).rejects.toMatchObject({ code: "OPERATION_RECOVERY_REQUIRED" });
+    expect(await s.actions.reconcile(plan.planId)).toMatchObject({ state: "not_applied", errorCode: "INTERRUPTED_BEFORE_DISPATCH" });
+    expect((await s.actions.execute(plan.planId, confirm(plan))).state).toBe("not_applied");
+    expect(readFileSync(lock, "utf8")).toBe(content);
+    expect(s.backend.sends).toBe(0);
+  });
+  it("准备状态出现响应证据时拒绝错误判定为未提交", async () => {
+    const s = setup(), plan = await ready(s);
+    writeFileSync(path.join(s.store.directory, `${plan.planId}.lock`), JSON.stringify({ pid: 2147483647 }));
+    await s.store.persistResponseEvidence(plan.planId, { code: 200 });
+    await expect(s.actions.reconcile(plan.planId)).rejects.toMatchObject({ code: "INVALID_PLAN" });
+    expect(s.store.read(plan.planId).state).toBe("prepared");
+    expect(s.backend.sends).toBe(0);
+  });
+  it("业务类型数值不安全时即便转换为字符串可匹配也拒绝执行", async () => {
+    const c = contract("close");
+    c.entityTypes = [String(Number.MAX_SAFE_INTEGER + 1)];
+    const s = setup([c]);
+    s.backend.record.entityType = c.entityTypes[0];
+    const plan = await ready(s);
+    s.backend.record.entityType = Number.MAX_SAFE_INTEGER + 1;
+    await expect(s.actions.execute(plan.planId, confirm(plan))).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(ready(s)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    expect(s.backend.sends).toBe(0);
+  });
   it("合并已核验表单默认值并检查动态必填", async () => {
     const s = setup();
     s.backend.required = ["reason"];

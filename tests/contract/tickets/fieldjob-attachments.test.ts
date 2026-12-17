@@ -34,7 +34,7 @@ function setup() {
     submission: parseFieldJobAttachmentUpload({ code: 200, result: [attachment] }, file, scope),
   };
   store.create(operation);
-  return { store, operation, options: { store, uploadOperationId: id, targetId: "1", context, currentValue: null, field } };
+  return { store, operation, options: { store, uploadOperationId: id, targetId: "1", context, currentValue: [], field } };
 }
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
 
@@ -73,9 +73,15 @@ describe("page-proven attachment wire adaptation", () => {
     expect(result.output.attachment).toEqual({ fileName: file.name, url: attachment.url, fileLength: file.size });
     expect(sameOriginAttachmentDownload(result.output.attachment, scope).path).toBe("/file/download/9");
   });
-  it("uses the confirmed local filename as the page does instead of trusting a server display label", () => {
-    const result = parseFieldJobAttachmentUpload({ code: 200, result: [{ ...attachment, fileName: "server-display-name.txt" }] }, file, scope);
-    expect(result.output.attachment).toMatchObject({ fileName: file.name });
+  it("keeps an upload uncertain when the returned filename differs from the confirmed local name", () => {
+    expect(() => parseFieldJobAttachmentUpload({ code: 200, result: [{ ...attachment, fileName: "server-display-name.txt" }] }, file, scope))
+      .toThrow(/文件名或大小/);
+  });
+  it.each([undefined, null, ""])("does not assume the missing document list %j is empty", currentValue => {
+    const s = setup();
+    expect(() => inspectFieldJobAttachmentLink({ ...s.options, currentValue })).toThrow(/完整附件列表/);
+    expect(fieldJobAttachmentLinkMatches(currentValue, "[]")).toBe(false);
+    expect(inspectFieldJobAttachmentLink({ ...s.options, currentValue: "[]" }).attachmentCount).toBe(1);
   });
   it("does not invent a download URL when only an opaque ID or preview was returned", () => {
     const result = parseFieldJobAttachmentUpload({ code: 200, result: [{ fileId: "opaque-file", fileUrl: attachment.fileUrl }] }, file, scope);

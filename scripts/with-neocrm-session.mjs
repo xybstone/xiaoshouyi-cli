@@ -27,11 +27,11 @@ export function validateReadOnlyArgs(args) {
       );
   }
   if (
-    !["search", "get", "capabilities", "timeline", "resolve"].includes(args[index + 1])
+    !["search", "get", "batch-get", "capabilities", "timeline", "resolve"].includes(args[index + 1])
   ) {
     throw new BridgeError(
       "READ_ONLY_REQUIRED",
-      "Allowed ticket commands: search, get, capabilities, timeline, resolve. CRM writes are disabled.",
+      "Allowed ticket commands: search, get, batch-get, capabilities, timeline, resolve. CRM writes are disabled.",
     );
   }
   return args;
@@ -41,7 +41,7 @@ async function main() {
   const [source, ...args] = process.argv.slice(2);
   if (!source || source === "--help") {
     console.log(
-      "Usage: node scripts/with-neocrm-session.mjs <approved-neocrm-project> ([--fields ...] ticket <search|get|capabilities|timeline|resolve> [options] | --mcp)",
+      "Usage: node scripts/with-neocrm-session.mjs <approved-neocrm-project> ([--fields ...] ticket <search|get|batch-get|capabilities|timeline|resolve> [options] | --mcp)",
     );
     process.exitCode = source ? 0 : 2;
     return;
@@ -64,8 +64,11 @@ async function main() {
   // CLI and long-running MCP now use the same refreshing provider. The source
   // library alone reads/refreshes its isolated store; no token is persisted here.
   process.env.XSY_NEOCRM_PROJECT = root;
-  delete process.env.XSY_ACCESS_TOKEN;
-  delete process.env.XSY_API_BASE_URL;
+  // The CLI loads .env after this bridge. Explicit empty values keep alternate
+  // credentials in that file from taking effect.
+  process.env.XSY_ACCESS_TOKEN = "";
+  process.env.XSY_API_BASE_URL = "";
+  process.env.XSY_CRM_COOKIE = "";
   process.env.XSY_TICKET_CONTRACTS = "";
   process.env.XSY_TICKET_WRITES = "";
   process.env.XSY_TICKET_APPROVAL_SECRET = "";

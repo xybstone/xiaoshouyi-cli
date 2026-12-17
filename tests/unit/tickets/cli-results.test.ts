@@ -3,7 +3,7 @@ import { Command } from "commander";
 import { registerTicketCommands } from "../../../src/commands/ticket.js";
 import { TicketError, type TicketOperation, type OperationState } from "../../../src/tickets/types.js";
 
-const mocks = vi.hoisted(() => ({ execute: vi.fn(), operation: vi.fn(), prepare: vi.fn() }));
+const mocks = vi.hoisted(() => ({ execute: vi.fn(), operation: vi.fn(), prepare: vi.fn(), get: vi.fn(), search: vi.fn() }));
 vi.mock("../../../src/services/ticket.service.js", async (original) => {
   const actual = await original<typeof import("../../../src/services/ticket.service.js")>();
   return { ...actual, createTicketService: () => mocks };
@@ -30,6 +30,7 @@ function operation(state: OperationState, errorCode?: string): TicketOperation {
 function cli(args: string[]) {
   const program = new Command().exitOverride()
     .option("--format <format>", "format", "json")
+    .option("--fields <fields>", "fields")
     .option("--timeout <seconds>", "timeout", "30")
     .option("--dry-run", "preview only");
   registerTicketCommands(program);
@@ -41,9 +42,31 @@ beforeEach(() => {
   previousExitCode = process.exitCode; process.exitCode = undefined;
   log = vi.spyOn(console, "log").mockImplementation(() => {});
   error = vi.spyOn(console, "error").mockImplementation(() => {});
-  mocks.execute.mockReset(); mocks.operation.mockReset(); mocks.prepare.mockReset();
+  for (const mock of Object.values(mocks)) mock.mockReset();
 });
 afterEach(() => { process.exitCode = previousExitCode; vi.restoreAllMocks(); });
+
+describe("工单命令参数与结果包装", () => {
+  it.each(["json", "raw"])("--fields 和 --include-context 同时使用时保留 %s 工单和关联上下文", async (format) => {
+    const result = { record: { name: "synthetic" }, context: { asset: { coverage: "not_linked" } } };
+    mocks.get.mockResolvedValue(result);
+    await cli(["ticket", "get", "1", "--include-context", "--fields", "name", "--format", format]);
+    expect(mocks.get).toHaveBeenCalledExactlyOnceWith("1", ["name"], true);
+    expect(format === "json" ? stdout().result : stdout()).toEqual(result);
+  });
+  it("指定字段时仍保留短页标记及原因", async () => {
+    const result = { records: [{ name: "synthetic" }], pageComplete: false, incompleteReason: "SHORT_PAGE" };
+    mocks.search.mockResolvedValue(result);
+    await cli(["ticket", "search", "--fields", "name"]);
+    expect(stdout().result).toEqual(result);
+  });
+  it("来源事件号传入 prepare，字段选项不会裁掉操作编号和指纹", async () => {
+    mocks.prepare.mockResolvedValue({ status: "ready", plan: { planId: id, fingerprint } });
+    await cli(["ticket", "prepare", "create", "--idempotency-key", "source:event", "--fields", "name"]);
+    expect(mocks.prepare.mock.calls[0][0]).toMatchObject({ action: "create", idempotencyKey: "source:event" });
+    expect(stdout().result.plan).toMatchObject({ planId: id, fingerprint });
+  });
+});
 
 describe("ticket execute 的业务结果和CLI退出状态", () => {
   it("只有已验证完成的操作输出成功JSON并保持exit0", async () => {

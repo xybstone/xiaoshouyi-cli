@@ -38,9 +38,10 @@ describe("详情目标与查询计数契约", () => {
     mocks.query.mockResolvedValue({ code: 200, result: { records: [{ id: "1" }], totalSize: 0 } });
     await expect(backend().query("synthetic bounded query")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
   });
-  it("不猜测原始count单位，领域count明确等于实际返回记录数", async () => {
-    mocks.query.mockResolvedValue({ code: 200, result: { records: [{ id: "1" }], totalSize: 1, count: 999 } });
+  it("拒绝与实际记录不符的 count，省略 count 时按可见记录数返回", async () => {
     expect((await backend().query("synthetic bounded query")).count).toBe(1);
+    mocks.query.mockResolvedValue({ code: 200, result: { records: [{ id: "1" }], totalSize: 1, count: 999 } });
+    await expect(backend().query("synthetic bounded query")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
   });
   it("未找到目标与目标错配分别报告", async () => {
     mocks.query.mockResolvedValue({ code: 200, result: { records: [], totalSize: 0 } });

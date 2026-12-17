@@ -1,5 +1,8 @@
 // Page-proven attachment wire protocol. Network writes stay in the shared engine.
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { open, realpath } from "node:fs/promises";
+import path from "node:path";
 import { canonical, digest } from "./contracts.js";
 import { OperationStore } from "./operation-store.js";
 import {
@@ -9,6 +12,33 @@ import {
 } from "./types.js";
 
 export const FIELDJOB_ATTACHMENT_FIELD = "customItem69__c";
+export async function readTicketAttachment(filePath: string): Promise<{ file: FileBinding; bytes: Uint8Array<ArrayBuffer> }> {
+  const resolved = await realpath(filePath);
+  const handle = await open(resolved, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await handle.stat();
+    if (!before.isFile() || before.size < 1 || before.size > 20 * 1024 * 1024)
+      fail("VALIDATION_FAILED", "附件必须为 1 字节至 20MiB 的普通文件");
+    const bytes = new Uint8Array(before.size);
+    const hash = createHash("sha256");
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, Math.min(256 * 1024, bytes.length - offset), offset);
+      if (!bytesRead) fail("PLAN_STALE", "附件读取时发生变化");
+      hash.update(bytes.subarray(offset, offset + bytesRead));
+      offset += bytesRead;
+    }
+    const after = await handle.stat();
+    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs)
+      fail("PLAN_STALE", "附件读取时发生变化");
+    return {
+      file: { path: resolved, name: path.basename(resolved), size: before.size, sha256: hash.digest("hex") },
+      bytes,
+    };
+  } finally {
+    await handle.close();
+  }
+}
 export const FIELDJOB_ATTACHMENT_UPLOAD_PATH = "/rest/file/v2.0/file/batch";
 export const FIELDJOB_ATTACHMENT_LINK_PATH = "/rest/data/v2.0/xobjects/fieldJob/masterdetails";
 export const FIELDJOB_ATTACHMENT_EVIDENCE = {
@@ -74,7 +104,7 @@ function descriptor(raw: unknown, base: string, boundFileName?: string): Attachm
   const value = object(raw);
   // FormFilePicker adds fileName from the chosen File. It does not synthesize
   // either URL, and does not require both the preview and download URLs.
-  const fileName = boundFileName ?? value.fileName;
+  const fileName = Object.hasOwn(value, "fileName") ? value.fileName : boundFileName;
   if (typeof fileName !== "string" || !fileName || fileName.length > 512 || /[\u0000-\u001f\u007f\/\\]/.test(fileName))
     fail("INVALID_RESPONSE", "附件回执没有有效文件名");
   const result: AttachmentDescriptor = { fileName };
@@ -149,7 +179,8 @@ export function parseFieldJobAttachmentUpload(raw: unknown, file: FileBinding, s
 }
 
 function documentFiles(value: unknown): unknown[] {
-  if (value === undefined || value === null || value === "") return [];
+  if (value === undefined || value === null || value === "")
+    fail("UNVERIFIED", "未读取到完整附件列表，无法确认已有附件，暂不能关联");
   if (typeof value === "string") {
     if (value.length > 256 * 1024) fail("INVALID_RESPONSE", "工单附件字段超过受控解析上限");
     try { value = JSON.parse(value); } catch { fail("INVALID_RESPONSE", "工单附件字段不是合法JSON"); }
@@ -233,6 +264,7 @@ export function inspectFieldJobAttachmentLink(options: {
 }
 
 export function fieldJobAttachmentLinkMatches(actual: unknown, preparedValue: string): boolean {
+  if (actual === undefined || actual === null || actual === "") return false;
   return canonical(documentFiles(actual)) === canonical(documentFiles(preparedValue));
 }
 

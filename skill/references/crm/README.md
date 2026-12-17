@@ -10,7 +10,11 @@
 xsy crm sync
 ```
 
-默认输出到 `~/.xiaoshouyi/crm-metadata/`。换目录用 `--dir`，或设置环境变量：
+技服工单另运行 `xsy crm sync --tickets`，同步 `fieldJob`、`account`、`user`、`fieldJobSea`、`fieldJobSeaItem` 和 `department`，保留已有销售对象。CLI 应使用与 MCP 进程相同的认证来源和 `XSY_CRM_KNOWLEDGE_DIR`。需要刷新时加 `--force`。
+
+同步只提供字段定义。业务类型须另核对当前可用类型，客户、业务类型、池和部门的解析还需配置已核验的工单引用契约。可把当前账号确认过的组合保存在关键字典 `fieldJob.technicalSupport.references` 中，调用 `sales_crm_field_dictionary` 并传 `{"dictionaryOnly":true}` 读取。选择前核对适用范围，通过 `tickets_prepare` 的 `references` 显式传入，避免同名误选。字段资料或历史样本无法单独证明新建表单默认值。
+
+默认输出到 `~/.xiaoshouyi/crm-metadata/scopes/<账号摘要>/`。可用 `--dir` 或以下环境变量切换根目录。
 
 ```bash
 export XSY_CRM_KNOWLEDGE_DIR=/path/to/crm-metadata
@@ -21,6 +25,10 @@ export XSY_CRM_KNOWLEDGE_DIR=/path/to/crm-metadata
 ```bash
 xsy crm status
 ```
+
+核实旧版资料的租户和账号后，用 `xsy crm sync --migrate-legacy` 将未分账号的旧资料绑定到当前身份，或重新执行同步。普通同步和读取不会回退到未绑定的缓存。环境静态令牌或缺少稳定身份信息时按令牌隔离，轮换后重新同步。
+
+`current.json` 指向 `versions/<版本号>/` 下的两份生成文件。手工整理的字典和指南保存在当前账号目录。`xsy crm sync --force --only fieldJob` 只刷新所选对象。部分请求失败时保留此前的整版缓存。
 
 ## 生成的文件
 

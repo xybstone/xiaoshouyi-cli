@@ -4,6 +4,7 @@ import { validateReadOnlyArgs } from "../../../scripts/with-neocrm-session.mjs";
 describe("NeoCRM 进程内凭据复用的只读边界", () => {
   it.each([
     ["ticket", "search", "--size", "3"],
+    ["ticket", "batch-get", "1,2"],
     ["--fields", "id,status", "--timeout", "20", "ticket", "get", "1"],
     ["--format=json", "ticket", "capabilities", "--refresh"],
     ["ticket", "timeline", "1"],

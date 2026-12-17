@@ -2,8 +2,9 @@ import axios from "axios";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readFileSync } from "node:fs";
 import { getApiClient } from "../api/client.js";
+import { budgetAdapter, readSignal } from "../api/budget.js";
+import { ApiError, PermissionError } from "../api/errors.js";
 import { getCrmCookie } from "../api/crm-client.js";
 import { getAuthManager } from "../auth/manager.js";
 import { CRM_BASE_URL, DEFAULT_TIMEOUT } from "../config.js";
@@ -23,18 +24,22 @@ import {
   type ResourceQuery,
 } from "./contracts.js";
 import { decodeResponse, normalizeMetadata } from "./metadata.js";
+import { readTicketMetadata } from "./metadata-cache.js";
+import { mapTicketReads } from "./read-scope.js";
 import { recoverByCorrelation } from "./recovery.js";
+import { isStandardCreate, primaryChecks, verifyRelatedRecords, verifyTicketRecord } from "./verification.js";
 import { OperationStore } from "./operation-store.js";
 import { fieldJobServerAction } from "./fieldjob-server-actions.js";
 import { decodeFieldJobDispatchResponse } from "./fieldjob-dispatch.js";
 import { inspectActivityRecordMetadata } from "./fieldjob-history.js";
 import {
   FIELDJOB_ATTACHMENT_FIELD,
-  fieldJobAttachmentLinkMatches,
   inspectFieldJobAttachmentLink,
   parseFieldJobAttachmentUpload,
+  readTicketAttachment,
 } from "./fieldjob-attachments.js";
 import {
+  fieldJobPermissionRequest,
   guardFieldJobWorkflowInspection,
   trustedPreprocessingFromOperation,
   validateFieldJobWorkflowSubmission,
@@ -103,8 +108,30 @@ export function normalizeRecord(raw: unknown): RecordData {
   }
   return result;
 }
+function fieldAccessDenied(error: unknown): boolean {
+  return error instanceof PermissionError || (error instanceof ApiError && error.code === 403) ||
+    object(error).code === "FORBIDDEN" || (axios.isAxiosError(error) && error.response?.status === 403);
+}
+function inspectionFields(meta: TicketMetadata, contracts: ActionContract[]): string[] {
+  const available = new Set(meta.fields.filter((field) => field.enabled !== false).map((field) => field.apiKey));
+  available.add("id");
+  return [...new Set([
+    ...DEFAULT_FIELDS, "entityType", "dimDepart",
+    ...contracts.flatMap((contract) => [
+      ...contract.preconditionFields,
+      ...(contract.recordPreconditions ?? []).map((condition) => condition.field),
+    ]),
+  ])].filter((field) => available.has(field));
+}
+function projectRecord(record: RecordData, fields: string[]): RecordData {
+  return Object.fromEntries(fields.filter((field) => Object.hasOwn(record, field)).map((field) => [field, record[field]]));
+}
 export class CrmTicketBackend implements TicketBackend {
   private readonly metadataReads = new AsyncLocalStorage<Map<string, Promise<TicketMetadata>>>();
+  private readonly inspectionRecord = new AsyncLocalStorage<{
+    id: string; contextKey: string; credentialKey: string; fields: Set<string>; record: RecordData;
+    workflowPermission?: Promise<unknown>;
+  }>();
   constructor(
     readonly registry: ContractRegistry,
     readonly timeout = DEFAULT_TIMEOUT,
@@ -115,6 +142,29 @@ export class CrmTicketBackend implements TicketBackend {
   }
   withReadScope<T>(operation: () => Promise<T>): Promise<T> {
     return this.metadataReads.run(new Map(), operation);
+  }
+  /** Only capability discovery can share a ticket snapshot. A prepare or execute always reads its own. */
+  async withInspectionRecord<T>(id: string, contracts: ActionContract[], read: (record: RecordData) => Promise<T>): Promise<T> {
+    const { context, credentialKey } = await this.contextSnapshot();
+    const meta = await this.metadata();
+    let fields = inspectionFields(meta, contracts);
+    let record: RecordData;
+    try {
+      record = await this.getUsingMetadata(id, fields, meta);
+    } catch (error) {
+      if (!fieldAccessDenied(error)) throw error;
+      // A field needed by one action can be forbidden. Probe the other actions separately.
+      fields = fields.filter((field) => field === "id" || field === "entityType");
+      try {
+        record = await this.getUsingMetadata(id, fields, meta);
+      } catch (fallbackError) {
+        if (!fieldAccessDenied(fallbackError) || fields.length === 1) throw fallbackError;
+        fields = ["id"];
+        record = await this.getUsingMetadata(id, fields, meta);
+      }
+    }
+    const snapshot = projectRecord(record, fields);
+    return this.inspectionRecord.run({ id, contextKey: context.key, credentialKey, fields: new Set(fields), record: snapshot }, () => read(snapshot));
   }
   async context(): Promise<TicketContext> {
     return (await this.contextSnapshot()).context;
@@ -214,7 +264,12 @@ export class CrmTicketBackend implements TicketBackend {
     const key = `${context.key}:${credentialKey}`;
     const cached = reads?.get(key);
     if (cached) return cached;
-    const pending = describeObject("fieldJob", { timeout: this.timeout }).then(normalizeMetadata);
+    const load = () => describeObject("fieldJob", { timeout: this.timeout }).then(normalizeMetadata);
+    const pending = context.identityVerified && context.subjectId && context.tenantId
+      ? readTicketMetadata(key, load, async () => {
+        const current = await this.contextSnapshot();
+        return `${current.context.key}:${current.credentialKey}`;
+      }) : load();
     reads?.set(key, pending);
     try { return await pending; }
     catch (error) {
@@ -238,8 +293,8 @@ export class CrmTicketBackend implements TicketBackend {
     )
       fail("INVALID_RESPONSE", "工单查询未返回可靠记录与总数");
     const records = result.records.map(normalizeRecord);
-    if (result.totalSize < records.length)
-      fail("INVALID_RESPONSE", "查询总数不能小于返回记录数");
+    if (result.totalSize < records.length || (Object.hasOwn(result, "count") && result.count !== records.length))
+      fail("INVALID_RESPONSE", "工单查询记录数量与响应计数不符");
     return { records, totalSize: result.totalSize, count: records.length };
   }
   async get(id: string, fields?: string[]): Promise<RecordData> {
@@ -278,23 +333,17 @@ export class CrmTicketBackend implements TicketBackend {
     id: string | undefined,
     input: RecordData,
   ): Promise<Inspection> {
-    const context = await this.context();
+    const { context, credentialKey } = await this.contextSnapshot();
     const meta = await this.metadata();
-    const available = new Set(meta.fields.map((f) => f.apiKey));
-    available.add("id");
     const conditionFields = (contract.recordPreconditions ?? []).map((condition) => condition.field);
     for (const field of conditionFields)
       if (field !== "id" && !meta.fields.some((candidate) => candidate.apiKey === field && candidate.enabled !== false))
         fail("UNVERIFIED", `记录状态条件字段尚未核验或不可用: ${field}`);
-    const fields = [
-      ...new Set([
-        ...DEFAULT_FIELDS,
-        ...contract.preconditionFields,
-        ...conditionFields,
-        "entityType",
-      ]),
-    ].filter((f) => available.has(f));
-    const record = id ? await this.getUsingMetadata(id, fields, meta) : null;
+    const fields = inspectionFields(meta, [contract]);
+    const snapshot = this.inspectionRecord.getStore();
+    const reusable = snapshot && snapshot.id === id && snapshot.contextKey === context.key &&
+      snapshot.credentialKey === credentialKey && fields.every((field) => snapshot.fields.has(field));
+    const record = !id ? null : reusable ? projectRecord(snapshot.record, fields) : await this.getUsingMetadata(id, fields, meta);
     if (contract.action !== "create" && record && contract.entityTypes &&
       !contract.entityTypes.includes(String(record.entityType)))
       fail("UNVERIFIED", "该业务类型尚未核验此动作");
@@ -477,8 +526,9 @@ export class CrmTicketBackend implements TicketBackend {
         fields: {},
         formVersion: "identity-unverified",
       };
-    const raw = await this.send(
-      contract.probe.request,
+    const probeRequest = contract.probe.request;
+    const probe = () => this.send(
+      probeRequest,
       {
         context,
         input: { ...contract.defaults, ...input },
@@ -487,6 +537,10 @@ export class CrmTicketBackend implements TicketBackend {
       },
       "read",
     );
+    // Native task permissions are one map for all actions on this record.
+    // Only share the exact fixed read in this capability inspection.
+    const raw = reusable && canonical(probeRequest) === canonical(fieldJobPermissionRequest())
+      ? await (snapshot.workflowPermission ??= probe()) : await probe();
     const form = contract.probe.formPath
       ? parseInput(formSchema, at(raw, contract.probe.formPath))
       : parseInput(formSchema, {});
@@ -526,6 +580,7 @@ export class CrmTicketBackend implements TicketBackend {
   async submit(
     contract: ActionContract,
     plan: TicketPlan,
+    expiresAtMs: number = Date.parse(plan.expiresAt),
   ): Promise<Submission> {
     if (!contract.request || contract.verification !== "verified")
       fail("UNVERIFIED", "缺少已核验写入协议");
@@ -544,7 +599,8 @@ export class CrmTicketBackend implements TicketBackend {
       plan.file,
       plan.requestHeaders,
       (diagnostic) => { responseDiagnostic = diagnostic; },
-      (response) => { this.operationStore?.writeResponseEvidence(plan.planId, response); },
+      async (response) => { await this.operationStore?.persistResponseEvidence(plan.planId, response); },
+      Math.min(Date.parse(plan.expiresAt), expiresAtMs),
     );
     const serverAction = fieldJobServerAction(contract, context.subjectId);
     if (serverAction === "assign") {
@@ -605,72 +661,59 @@ export class CrmTicketBackend implements TicketBackend {
       target: { id: targetId },
       result: { ...submission.output, id: submission.id },
     };
-    const records = contract.verify.query
-      ? (
-          await this.resource(
-            contract.verify.query,
-            contract.verify.query.bind === "result"
-              ? (submission.id ?? "")
-              : targetId,
-            1,
-            100,
-          )
-        ).records
-      : [
-          await this.get(
-            targetId,
-            contract.verify.checks.map((c) => c.field),
-          ),
-        ];
-    const matches = (record: RecordData, check: { field: string; expected: unknown }): boolean => {
-      if (record[check.field] === undefined) return false;
-      const expected = template(check.expected, bindings);
-      if (serverAction === "attachment_link" && check.field === FIELDJOB_ATTACHMENT_FIELD)
-        return typeof expected === "string" && fieldJobAttachmentLinkMatches(record[check.field], expected);
-      return canonical(record[check.field]) === canonical(expected);
-    };
-    const checks = contract.verify.checks.map((c) => ({
-      field: c.field,
-      matched: records.some((record) => matches(record, c)),
-    }));
-    // 多个检查必须在同一条关联记录上成立，不能跨行拼凑一个成功结果。
-    let matched = records.some((r) =>
-      contract.verify!.checks.every((check) => matches(r, check)),
-    );
-    for (const group of contract.verify.additional ?? []) {
-      const related = (
-        await this.resource(
-          group.query,
-          group.query.bind === "result" ? (submission.id ?? "") : targetId,
-          1,
-          100,
-        )
-      ).records;
-      const complete = related.some((r) =>
-        group.checks.every(
-          (c) =>
-            r[c.field] !== undefined &&
-            canonical(r[c.field]) === canonical(template(c.expected, bindings)),
-        ),
-      );
-      matched = matched && complete;
-      checks.push(
-        ...group.checks.map((c) => ({
-          field: `${group.name}.${c.field}`,
-          matched: related.some(
-            (r) =>
-              r[c.field] !== undefined &&
-              canonical(r[c.field]) ===
-                canonical(template(c.expected, bindings)),
-          ),
-        })),
-      );
+    const checks = primaryChecks(contract, bindings);
+    const linkId = (query: ResourceQuery) => query.bind === "result" ? submission.id ?? "" : targetId;
+    let verification: VerificationResult;
+    if (contract.verify.query) {
+      const query = contract.verify.query;
+      verification = await verifyRelatedRecords(query, linkId(query), checks, this.resource.bind(this));
+    } else {
+      const create = isStandardCreate(contract);
+      let record: RecordData;
+      try {
+        record = await this.get(targetId, checks.map((check) => check.field));
+      } catch (error) {
+        if (!create || (!fieldAccessDenied(error) && object(error).code !== "UNVERIFIED")) throw error;
+        const minimal = ["id", "name", "status"];
+        try {
+          record = projectRecord(await this.get(targetId, minimal), minimal);
+        } catch (fallbackError) {
+          if (!fieldAccessDenied(fallbackError) && object(fallbackError).code !== "UNVERIFIED") throw fallbackError;
+          record = {};
+        }
+      }
+      verification = verifyTicketRecord(record, checks, create, serverAction === "attachment_link");
     }
-    return { status: matched ? "verified" : "pending", checks };
+    const related = await mapTicketReads(contract.verify.additional ?? [], async (group) => {
+      const conditions = group.checks.map(({ field, expected }) => ({ field, expected: template(expected, bindings) }));
+      return verifyRelatedRecords(group.query, linkId(group.query), conditions, this.resource.bind(this), group.name);
+    });
+    for (const result of related) {
+      if (result.status !== "verified") verification.status = "pending";
+      verification.checks.push(...result.checks);
+      if (result.incompleteSources) (verification.incompleteSources ??= []).push(...result.incompleteSources);
+    }
+    return verification;
   }
   async recover(contract: ActionContract, plan: TicketPlan) {
     const context = await this.context();
     if (context.key !== plan.contextKey) fail("CONTEXT_MISMATCH", "恢复身份与原操作不一致");
+    if (isStandardCreate(contract) && this.operationStore && contract.request?.resultIdPath) {
+      const receipt = this.operationStore.readResponseEvidence(plan.planId);
+      if (receipt && !receipt.redactedPaths.length && context.identityVerified &&
+        receipt.binding.contextKey === context.key && receipt.binding.action === "create" &&
+        receipt.binding.fingerprint === plan.fingerprint && receipt.binding.operationId === plan.operationId &&
+        receipt.binding.contractHash === plan.contractHash && plan.contractHash === digest(contract)) {
+        const { httpStatus, body } = object(receipt.raw);
+        const code = at(body, contract.request.successPath), id = at(body, contract.request.resultIdPath);
+        if (typeof httpStatus === "number" && Number.isInteger(httpStatus) && httpStatus >= 200 && httpStatus < 300 &&
+          contract.request.successValues.some((value) => protocolValueMatches(value, code)) &&
+          (typeof id === "string" || Number.isSafeInteger(id)) && idSchema.safeParse(String(id)).success) {
+          const output = Object.fromEntries(Object.entries(contract.request.outputPaths ?? {}).map(([key, path]) => [key, at(body, path) ?? null]));
+          return { status: "matched" as const, matchedCount: 1, submission: { id: String(id), output } };
+        }
+      }
+    }
     if (fieldJobServerAction(contract, context.subjectId) === "attachment_upload" && this.operationStore) {
       const evidence = this.operationStore.readResponseEvidence(plan.planId);
       if (!evidence || evidence.redactedPaths.length || !plan.file || !context.tenantId)
@@ -697,11 +740,13 @@ export class CrmTicketBackend implements TicketBackend {
     }
     return recoverByCorrelation(this, contract, plan);
   }
-  async resource(spec: ResourceQuery, id: string, page: number, size: number) {
+  async resource(spec: ResourceQuery, id: string, page: number, size: number, exactId?: string) {
     parseInput(idSchema, id);
+    if (exactId !== undefined) parseInput(idSchema, exactId);
+    const byId = exactId && spec.linkField !== "id" ? ` and id = '${escapeSql(exactId)}'` : "";
     return this.query(
       buildListQuery(spec.apiKey, [...new Set(["id", ...spec.fields])], {
-        where: `${spec.linkField} = '${escapeSql(id)}'`,
+        where: `${spec.linkField} = '${escapeSql(id)}'${byId}`,
         order: "id desc",
         offset: (page - 1) * size,
         size,
@@ -726,6 +771,7 @@ export class CrmTicketBackend implements TicketBackend {
     const headers = object(template(spec.headers ?? {}, bindings));
     if (cookie) headers.Cookie = cookie;
     const config = {
+      ...(spec.host === "crm" ? { adapter: budgetAdapter(axios.getAdapter(axios.defaults.adapter!), true), signal: readSignal() } : {}),
       method: "GET" as const,
       url,
       params: object(template(spec.payload ?? {}, bindings)),
@@ -768,7 +814,8 @@ export class CrmTicketBackend implements TicketBackend {
     file?: FileBinding,
     preparedHeaders?: Record<string, string>,
     onResponseDiagnostic?: (diagnostic: TicketOperation["remoteError"]) => void,
-    onResponseEvidence?: (body: unknown) => void,
+    onResponseEvidence?: (body: unknown) => Promise<void>,
+    expiresAtMs?: number,
   ): Promise<unknown> {
     const context = object(bindings.context) as unknown as TicketContext;
     const payload =
@@ -792,16 +839,13 @@ export class CrmTicketBackend implements TicketBackend {
     if (spec.encoding === "multipart") {
       if (kind !== "write" || !file || !spec.fileField)
         fail("INVALID_CONTRACT", "上传动作缺少绑定文件");
-      const bytes = readFileSync(file.path);
-      if (
-        bytes.length !== file.size ||
-        createHash("sha256").update(bytes).digest("hex") !== file.sha256
-      )
+      const { bytes, file: checked } = await readTicketAttachment(file.path);
+      if (canonical(checked) !== canonical(file))
         fail("PLAN_STALE", "发送前附件内容已变化");
       const form = new FormData();
       for (const [k, v] of Object.entries(object(payload)))
         form.append(k, typeof v === "string" ? v : JSON.stringify(v));
-      form.append(spec.fileField, new Blob([new Uint8Array(bytes)]), file.name);
+      form.append(spec.fileField, new Blob([bytes]), file.name);
       data = form;
     }
     const headers = { ...object(preparedHeaders ?? template(spec.headers ?? {}, bindings)) } as Record<
@@ -818,9 +862,16 @@ export class CrmTicketBackend implements TicketBackend {
         : spec.encoding === "json"
           ? "application/json"
           : "application/x-www-form-urlencoded";
+    if (kind === "write" && (expiresAtMs === undefined || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()))
+      fail("PLAN_EXPIRED", "发送前计划或授权已过期，未提交写入");
     const response = await (
       spec.host === "api" ? getApiClient() : axios
     ).request({
+      ...(spec.host === "crm" ? {
+        adapter: budgetAdapter(axios.getAdapter(axios.defaults.adapter!), kind === "read"),
+        signal: kind === "read" ? readSignal() : undefined,
+      } : {}),
+      xsyExpiresAt: expiresAtMs,
       url: this.route(spec, bindings),
       baseURL: spec.host === "api" ? context.apiBaseUrl : context.crmBaseUrl,
       method: spec.method,
@@ -841,7 +892,7 @@ export class CrmTicketBackend implements TicketBackend {
     });
     if (kind === "write") onResponseDiagnostic?.(diagnostic);
     // Store the response before interpreting success codes or adapter fields.
-    if (kind === "write") onResponseEvidence?.({ httpStatus: response.status, body: response.data });
+    if (kind === "write") await onResponseEvidence?.({ httpStatus: response.status, body: response.data });
     if (
       response.status >= 200 &&
       response.status < 300 &&

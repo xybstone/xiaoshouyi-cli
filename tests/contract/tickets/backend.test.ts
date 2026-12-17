@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { getApiClient, resetApiClient } from "../../../src/api/client.js";
 import { CrmTicketBackend } from "../../../src/tickets/backend.js";
+import { withTicketReadCache } from "../../../src/tickets/metadata-cache.js";
+import { fieldJobPermissionRequest } from "../../../src/tickets/fieldjob-workflow.js";
 import { ContractRegistry } from "../../../src/tickets/contracts.js";
 import { bindFile } from "../../../src/tickets/actions.js";
 import { KNOWN_FIELDS, type TicketPlan } from "../../../src/tickets/types.js";
@@ -149,6 +151,53 @@ afterEach(() => {
   for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 describe("生产适配器的合成传输契约", () => {
+  it("同一 MCP 调用方跨实例复用字段，按调用方和令牌隔离，写入及回查重新读取", async () => {
+    const get = (actor: string) => withTicketReadCache(actor, "tickets_get", {}, () => new CrmTicketBackend(registry()).get("1"));
+    mocks.describe.mockClear(); mocks.query.mockClear();
+    await get("reader");
+    await get("reader");
+    expect(mocks.describe).toHaveBeenCalledTimes(1);
+    expect(mocks.query).toHaveBeenCalledTimes(2);
+    await get("another");
+    mocks.token.mockResolvedValue("rotated");
+    await get("reader");
+    expect(mocks.describe).toHaveBeenCalledTimes(3);
+    for (const tool of ["tickets_prepare", "tickets_execute", "tickets_operation_get", "tickets_capabilities"]) {
+      const meta = await withTicketReadCache("reader", tool, { refresh: true }, () => new CrmTicketBackend(registry()).metadata());
+      expect(meta.flags.disabled).toBe(true);
+    }
+    await get("reader");
+    expect(mocks.describe).toHaveBeenCalledTimes(8);
+  });
+  it("字段读取时更换凭据不发布缓存，字段拒绝后下次重新读取", async () => {
+    const backend = new CrmTicketBackend(registry());
+    const get = () => withTicketReadCache("rotation", "tickets_search", {}, () => backend.get("1"));
+    mocks.describe.mockClear(); mocks.query.mockClear();
+    mocks.token.mockResolvedValueOnce("before-rotation");
+    await expect(get()).rejects.toMatchObject({ code: "CONTEXT_MISMATCH" });
+    expect(mocks.query).not.toHaveBeenCalled();
+    await get();
+    mocks.query.mockResolvedValueOnce({ code: 403 });
+    await expect(get()).rejects.toThrow();
+    await get();
+    expect(mocks.describe).toHaveBeenCalledTimes(3);
+  });
+  it("同一快照内的原生工作流权限表只读一次，下一轮重新探测", async () => {
+    const r = registry(), backend = new CrmTicketBackend(r);
+    const contract = r.get("close");
+    const probe = { ...contract.probe!, request: fieldJobPermissionRequest() };
+    const allowed = { ...contract, probe };
+    const denied = { ...contract, probe: { ...probe, permissionPath: "data.denied" } };
+    const send = vi.fn(async (config) => ({ config, status: 200, statusText: "OK", headers: {},
+      data: { code: 200, data: { permission: true, allowed: true, denied: false } } }));
+    getApiClient().defaults.adapter = send;
+    const inspect = () => backend.withReadScope(() => backend.withInspectionRecord("1", [allowed, denied], async () =>
+      Promise.all([backend.inspect(allowed, "1", {}), backend.inspect(denied, "1", {})])));
+    expect((await inspect()).map((item) => item.permission)).toEqual(["allowed", "denied"]);
+    expect(send).toHaveBeenCalledTimes(1);
+    await inspect();
+    expect(send).toHaveBeenCalledTimes(2);
+  });
   it("同一次读取合并并发元数据请求，业务记录仍每次重新查询", async () => {
     const backend = new CrmTicketBackend(registry());
     mocks.describe.mockClear(); mocks.query.mockClear();
@@ -209,6 +258,53 @@ describe("生产适配器的合成传输契约", () => {
     expect(mocks.describe).toHaveBeenCalledTimes(1);
     expect(mocks.query).toHaveBeenCalledTimes(2);
     expect(send).toHaveBeenCalledTimes(2);
+  });
+  it("只在能力查询内按动作投影共享的主表快照，凭据变化会重新读取", async () => {
+    const r = registry({ preconditionFields: ["status"] }), backend = new CrmTicketBackend(r);
+    const contract = r.get("close");
+    const extended = { ...contract, preconditionFields: ["status", "ownerId"] };
+    mocks.query.mockClear().mockResolvedValue({ code: 200,
+      result: { totalSize: 1, count: 1, records: [{ id: "1", ownerId: "8", status: "Closed", dimDepart: "5" }] } });
+    const send = vi.fn(async (config) => ({ config, status: 200, statusText: "OK", headers: {},
+      data: { code: 200, data: { permission: true, allowed: true } } }));
+    getApiClient().defaults.adapter = send;
+    await backend.withReadScope(() => backend.withInspectionRecord("1", [contract, extended], async () => {
+      const [base, full] = await Promise.all([backend.inspect(contract, "1", {}), backend.inspect(extended, "1", {})]);
+      expect(base.record?.ownerId).toBeUndefined();
+      expect(full.record?.ownerId).toBe("8");
+      expect(base.record?.dimDepart).toBe("5");
+      expect(mocks.query).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(2);
+      mocks.token.mockResolvedValue("new-synthetic-token");
+      await backend.inspect(contract, "1", {});
+      expect(mocks.query).toHaveBeenCalledTimes(2);
+    }));
+    await backend.inspect(contract, "1", {});
+    expect(mocks.query).toHaveBeenCalledTimes(3);
+  });
+  it("合并查询缺少字段权限时只回退到最小字段，独立动作仍能探测", async () => {
+    const r = registry(), backend = new CrmTicketBackend(r);
+    const contract = r.get("close");
+    mocks.query.mockClear().mockResolvedValueOnce({ code: 403 });
+    getApiClient().defaults.adapter = async (config) => ({ config, status: 200, statusText: "OK", headers: {},
+      data: { code: 200, data: { permission: true, allowed: true } } });
+    await backend.withReadScope(() => backend.withInspectionRecord("1", [contract], async (record) => {
+      expect(record).toEqual({ id: "1", entityType: "2" });
+      expect((await backend.inspect(contract, "1", {})).record?.status).toBe("Closed");
+      expect(mocks.query).toHaveBeenCalledTimes(3);
+    }));
+  });
+  it("服务端给出的 count 与实际记录不符时不能丢弃原计数", async () => {
+    const backend = new CrmTicketBackend(registry());
+    mocks.query.mockResolvedValueOnce({ code: 200, result: { totalSize: 1, count: 0, records: [{ id: "1" }] } });
+    await expect(backend.query("select id from fieldJob")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+  it("提交方法在实际请求前检查授权时限，过期不发送", async () => {
+    const r = registry(), backend = new CrmTicketBackend(r);
+    const send = vi.fn(); getApiClient().defaults.adapter = send;
+    await expect(backend.submit(r.get("close"), plan((await backend.context()).key), Date.now() - 1))
+      .rejects.toMatchObject({ code: "PLAN_EXPIRED" });
+    expect(send).not.toHaveBeenCalled();
   });
   it("发送最终 payload，禁止写入重放与重定向", async () => {
     const r = registry();
@@ -343,7 +439,7 @@ describe("生产适配器的合成传输契约", () => {
     const f = path.join(d, "synthetic.txt");
     writeFileSync(f, "synthetic bytes");
     const p = plan((await backend.context()).key);
-    p.file = bindFile(f);
+    p.file = await bindFile(f);
     await backend.submit(r.get("close"), p);
     expect(data).toBeInstanceOf(FormData);
     expect(contentType).toContain("multipart/form-data");
@@ -426,8 +522,8 @@ describe("生产适配器的合成传输契约", () => {
       code: 200,
       result: {
         records: [
-          { id: "1", a: 1, b: 0 },
-          { id: "2", a: 0, b: 1 },
+          { id: "2", ticketId: "1", a: 0, b: 1 },
+          { id: "1", ticketId: "1", a: 1, b: 0 },
         ],
         totalSize: 2,
       },
@@ -441,6 +537,39 @@ describe("生产适配器的合成传输契约", () => {
         )
       ).status,
     ).toBe("pending");
+  });
+  it("有事件 ID 时同时限制父工单和事件 ID，拒绝返回其它父单", async () => {
+    const r = registry({ verify: {
+      query: { apiKey: "syntheticHistory", fields: ["id", "ticketId", "event"], linkField: "ticketId" },
+      checks: [{ field: "id", expected: { $ref: "result.eventId" } }, { field: "event", expected: "sent" }],
+    } });
+    const backend = new CrmTicketBackend(r);
+    const page = (ticketId: string) => ({ code: 200, result: { totalSize: 1, records: [{ id: "21", ticketId, event: "sent" }] } });
+    mocks.query.mockClear().mockResolvedValueOnce(page("1")).mockResolvedValueOnce(page("2"));
+    const p = plan((await backend.context()).key);
+    const verify = () => backend.verify(r.get("close"), p, { output: { eventId: 21 } });
+    expect((await verify()).status).toBe("verified");
+    expect(mocks.query.mock.calls[0][0]).toMatch(/ticketId = '1' and id = '21' order by id desc limit 0,1/i);
+    expect((await verify()).status).toBe("pending");
+  });
+  it("关联记录在第二页仍能核验，重复页和短页会标明没有查完的来源", async () => {
+    const r = registry({ verify: { checks: [{ field: "status", expected: "Closed" }], additional: [{
+      name: "history", query: { apiKey: "syntheticHistory", fields: ["event"], linkField: "ticketId" },
+      checks: [{ field: "event", expected: "sent" }],
+    }] } });
+    const backend = new CrmTicketBackend(r), p = plan((await backend.context()).key);
+    const firstPage = Array.from({ length: 100 }, (_, index) => ({ id: String(201 - index), ticketId: "1", event: "other" }));
+    const verify = async (records: { id: string; event: string }[]) => {
+      mocks.query.mockResolvedValueOnce({ code: 200, result: { totalSize: 1, records: [{ id: "1", status: "Closed" }] } })
+        .mockResolvedValueOnce({ code: 200, result: { totalSize: 200, records: firstPage } })
+        .mockResolvedValueOnce({ code: 200, result: { totalSize: 200, records } });
+      return backend.verify(r.get("close"), p, { output: {} });
+    };
+    const second = Array.from({ length: 100 }, (_, index) => ({ id: String(101 - index), ticketId: "1", event: "sent" }));
+    expect((await verify(second)).status).toBe("verified");
+    expect(mocks.query.mock.calls.at(-1)?.[0]).toMatch(/limit 100,100$/i);
+    expect(await verify(firstPage)).toMatchObject({ status: "pending", incompleteSources: ["history"] });
+    expect(await verify(second.slice(1))).toMatchObject({ status: "pending", incompleteSources: ["history"] });
   });
   it("主表正确但必要联动缺失时仍 pending", async () => {
     const r = registry({

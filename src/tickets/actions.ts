@@ -1,11 +1,11 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
-import path from "node:path";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { ContractRegistry, canonical, digest, isServerReportUpdate, recordPreconditionsMatch, template } from "./contracts.js";
 import { OperationStore } from "./operation-store.js";
 import { withFreshReads } from "./read-scope.js";
 import { fieldJobServerAction } from "./fieldjob-server-actions.js";
+import { readTicketAttachment } from "./fieldjob-attachments.js";
+import { recheckBindings, validateBindingContext, type ReferenceBinding } from "./references.js";
 import {
   fail,
   parseInput,
@@ -26,19 +26,15 @@ import {
   type TicketMetadata,
 } from "./types.js";
 
-export function bindFile(filePath: string): FileBinding {
-  const resolved = realpathSync(filePath);
-  const info = statSync(resolved);
-  if (!info.isFile() || info.size > 20 * 1024 * 1024 || info.size === 0)
-    fail("VALIDATION_FAILED", "附件必须为 1 字节至 20MiB 的普通文件");
-  const data = readFileSync(resolved);
-  if (data.length !== info.size) fail("PLAN_STALE", "附件读取时发生变化");
-  return {
-    path: resolved,
-    name: path.basename(resolved),
-    size: data.length,
-    sha256: createHash("sha256").update(data).digest("hex"),
-  };
+export async function bindFile(filePath: string): Promise<FileBinding> {
+  return (await readTicketAttachment(filePath)).file;
+}
+// Preserve the operation ID wire format and publish directly to a single file.
+// A separate idempotency index could get out of sync on process death.
+function eventOperationId(contextKey: string, event: string): string {
+  const hex = digest({ contextKey, event });
+  const variant = ((parseInt(hex[16], 16) & 3) | 8).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 export function fingerprint(
   plan: Omit<TicketPlan, "fingerprint"> | TicketPlan,
@@ -155,12 +151,20 @@ function assertInspection(i: Inspection, contract: ActionContract): void {
       "当前工单动作未允许",
     );
 }
+function checkEntityType(contract: ActionContract, input: RecordData, inspection: Inspection): void {
+  const type = contract.action === "create" ? input.entityType : inspection.record?.entityType;
+  if (typeof type === "number" && !Number.isSafeInteger(type))
+    fail(contract.action === "create" ? "VALIDATION_FAILED" : "INVALID_RESPONSE", "工单业务类型 ID 数值不安全");
+  if (contract.entityTypes && !contract.entityTypes.includes(String(type)))
+    fail("UNVERIFIED", "该业务类型尚未核验此动作");
+}
 export interface Confirmation {
   fingerprint: string;
   source: "cli" | "host";
   reference: string;
   purpose?: "execute" | "operation_review";
   reviewFingerprint?: string;
+  expiresAt?: string;
 }
 const reviewSchema = z.object({
   outcome: z.enum(["applied", "not_applied", "inconclusive"]),
@@ -177,7 +181,7 @@ export function normalizeOperationReview(raw: unknown): OperationReview {
 }
 type PreparationResult =
   | { status: "blocked"; code: string; action: string; reason: string }
-  | { status: "ready"; plan: TicketPlan };
+  | { status: "ready"; plan: TicketPlan; reused?: true; state?: TicketOperation["state"] };
 export class TicketActions {
   constructor(
     readonly backend: TicketBackend,
@@ -185,12 +189,35 @@ export class TicketActions {
     readonly store: OperationStore,
     readonly now: () => number = Date.now,
   ) {}
-  async prepare(raw: unknown): Promise<PreparationResult> {
-    return withFreshReads(this.backend, () => this.prepareInScope(raw));
+  async prepare(raw: unknown, referenceBindings?: ReferenceBinding[]): Promise<PreparationResult> {
+    return withFreshReads(this.backend, () => this.prepareInScope(raw, referenceBindings));
   }
-  private async prepareInScope(raw: unknown): Promise<PreparationResult> {
+  private async prepareInScope(raw: unknown, referenceBindings?: ReferenceBinding[]): Promise<PreparationResult> {
     const args = parseInput(prepareSchema, raw);
-    const contract = this.registry.get(args.action);
+    const requestHash = (file?: FileBinding) => digest({
+      action: args.action, target: args.id, input: args.input, referenceBindings, file,
+    });
+    const eventScope = args.idempotencyKey ? await this.backend.context() : undefined;
+    const id = eventScope && args.idempotencyKey ? eventOperationId(eventScope.key, args.idempotencyKey) : randomUUID();
+    const reuse = async (existing: TicketOperation): Promise<PreparationResult> => {
+      const { plan, state } = existing;
+      if (!eventScope?.identityVerified || plan.contextKey !== eventScope.key)
+        fail("CONTEXT_MISMATCH", "复用计划前需核验当前账号和环境");
+      if (!same(fingerprint(plan), plan.fingerprint)) fail("INVALID_PLAN", "原计划内容或指纹已变化");
+      if (plan.requestHash !== requestHash(plan.file) || (plan.file &&
+          plan.requestHash !== requestHash(await bindFile(String(plan.input.filePath ?? plan.file.path)))))
+        fail("IDEMPOTENCY_CONFLICT", "该来源事件号已绑定不同请求，不能覆盖原计划");
+      if (state === "prepared" && Date.parse(plan.expiresAt) <= this.now())
+        fail("PLAN_EXPIRED", "原计划已过期，请先回查原操作，确认未提交后使用新的事件号准备", { operationId: id });
+      return { status: "ready", reused: true, state, plan };
+    };
+    // An earlier send may have changed the record or its applicable contract.
+    // Look up the immutable request first and never grant it a fresh lifetime.
+    if (eventScope) {
+      const previous = this.store.find(id);
+      if (previous) return reuse(previous);
+    }
+    const contract = await this.registry.resolve(args.action, args.id, args.input, this.backend);
     if (contract.verification !== "verified")
       return {
         status: "blocked",
@@ -205,7 +232,7 @@ export class TicketActions {
       fail("VALIDATION_FAILED", "该动作需要明确工单 ID");
     if (args.action === "create" && args.id)
       fail("VALIDATION_FAILED", "创建动作不能指定已有工单 ID");
-    const context = await this.backend.context();
+    const context = eventScope ?? await this.backend.context();
     const inspection = await this.backend.inspect(
       contract,
       args.id,
@@ -219,16 +246,9 @@ export class TicketActions {
       ...inspection.defaults,
       ...args.input,
     };
+    validateBindingContext(referenceBindings, input, inspection.record);
     validateInput(contract, inspection, input);
-    const entityType =
-      args.action === "create"
-        ? input.entityType
-        : inspection.record?.entityType;
-    if (
-      contract.entityTypes &&
-      !contract.entityTypes.includes(String(entityType))
-    )
-      fail("UNVERIFIED", "该业务类型尚未核验此动作");
+    checkEntityType(contract, input, inspection);
     let metadataHash: string | undefined;
     if (contract.fieldMode !== "action") {
       const metadata = await this.backend.metadata();
@@ -268,9 +288,8 @@ export class TicketActions {
     }
     const file =
       contract.request?.encoding === "multipart"
-        ? bindFile(String(input.filePath ?? ""))
+        ? await bindFile(String(input.filePath ?? ""))
         : undefined;
-    const id = randomUUID();
     const bindings = {
       input,
       target: { id: args.id },
@@ -289,6 +308,8 @@ export class TicketActions {
       planId: id,
       operationId: id,
       contextKey: context.key,
+      requestHash: args.idempotencyKey ? requestHash(file) : undefined,
+      referenceBindings,
       action: args.action,
       targetId: args.id,
       contractVersion: contract.version,
@@ -309,7 +330,8 @@ export class TicketActions {
       ...unsigned,
       fingerprint: fingerprint(unsigned),
     };
-    this.store.create({ plan, state: "prepared", updatedAt: plan.createdAt });
+    const createdNew = await this.store.publish({ plan, state: "prepared", updatedAt: plan.createdAt });
+    if (!createdNew) return reuse(this.store.read(id));
     return { status: "ready", plan };
   }
   async execute(
@@ -336,12 +358,17 @@ export class TicketActions {
           }
         : initial;
     const release = this.store.lock(id);
+    let releaseTarget: (() => void) | undefined;
     try {
       const operation = this.store.read(id);
       const plan = operation.plan;
       if (operation.state !== "prepared") return operation;
-      await this.assertPlan(plan, confirmation);
-      const contract = this.registry.get(plan.action);
+      const scope = await this.assertPlan(plan, confirmation);
+      const contract = this.registry.getForPlan(plan);
+      if (plan.targetId) {
+        const scopeKey = scope.tenantId ? digest({ api: scope.apiBaseUrl, crm: scope.crmBaseUrl, tenant: scope.tenantId }) : plan.contextKey;
+        releaseTarget = this.store.targetLock(scopeKey, plan.targetId);
+      }
       const inspection = await this.backend.inspect(
         contract,
         plan.targetId,
@@ -350,6 +377,8 @@ export class TicketActions {
       if (!recordPreconditionsMatch(contract, inspection.record))
         fail("ACTION_NOT_ALLOWED", "当前工单状态不满足该动作的记录条件");
       assertInspection(inspection, contract);
+      checkEntityType(contract, plan.input, inspection);
+      await recheckBindings(this.backend, this.registry, plan, inspection.record);
       if (snapshot(contract, inspection) !== plan.snapshotHash)
         fail("PLAN_STALE", "工单状态、权限或表单规则已变化，请重新 prepare");
       if (
@@ -358,9 +387,11 @@ export class TicketActions {
       )
         fail("PLAN_STALE", "字段元数据已变化，请重新 prepare");
       validateInput(contract, inspection, plan.input);
-      if (plan.file && digest(bindFile(plan.file.path)) !== digest(plan.file))
+      if (plan.file && digest(await bindFile(plan.file.path)) !== digest(plan.file))
         fail("PLAN_STALE", "附件内容或路径已变化");
       const context = await this.backend.context();
+      if (context.key !== plan.contextKey || !context.identityVerified)
+        fail("CONTEXT_MISMATCH", "提交前身份或环境已变化");
       const payload = template(contract.request?.payload ?? {}, {
         input: plan.input,
         target: { id: plan.targetId },
@@ -379,6 +410,7 @@ export class TicketActions {
       });
       if (canonical(requestHeaders) !== canonical(plan.requestHeaders ?? {}))
         fail("PLAN_STALE", "最终请求头部已变化");
+      const deadline = this.deadline(confirmation, plan);
       operation.confirmation = {
         source: confirmation.source,
         reference: confirmation.reference,
@@ -386,18 +418,20 @@ export class TicketActions {
       };
       operation.state = "dispatching";
       operation.updatedAt = new Date(this.now()).toISOString();
-      this.store.save(operation);
+      await this.store.persist(operation);
       try {
-        operation.submission = await this.backend.submit(contract, plan);
+        if (deadline <= this.now()) fail("PLAN_EXPIRED", "发送前计划或授权已过期，未提交写入");
+        operation.submission = await this.backend.submit(contract, plan, deadline);
         operation.state = "applied_pending_verification";
       } catch (error) {
-        // 仅已核验协议明确拒绝时才判定 rejected；其余发送后异常不重放。
+        // Only known pre-dispatch failures are definitively not applied. Lost
+        // responses remain unknown and must never lead to a second send.
         const code =
           error && typeof error === "object" && "code" in error
             ? String(error.code)
             : "OUTCOME_UNKNOWN";
-        operation.state =
-          code === "REMOTE_REJECTED" ? "rejected" : "outcome_unknown";
+        operation.state = code === "REMOTE_REJECTED" ? "rejected"
+          : ["PLAN_EXPIRED", "QUEUE_FULL", "CANCELLED_BEFORE_DISPATCH"].includes(code) ? "not_applied" : "outcome_unknown";
         operation.errorCode = code;
         if (error instanceof TicketError) {
           operation.errorMessage = safeDiagnosticMessage(error.message);
@@ -405,14 +439,14 @@ export class TicketActions {
           if (Object.keys(diagnostic).length) operation.remoteError = diagnostic;
         }
         operation.updatedAt = new Date(this.now()).toISOString();
-        this.store.save(operation);
+        await this.store.persist(operation);
         return operation;
       }
       operation.updatedAt = new Date(this.now()).toISOString();
-      this.store.save(operation);
+      await this.store.persist(operation);
       return await this.verifyOperation(operation, contract);
     } finally {
-      release();
+      try { releaseTarget?.(); } finally { release(); }
     }
   }
   async reconcile(id: string): Promise<TicketOperation> {
@@ -422,9 +456,30 @@ export class TicketActions {
       fail("CONTEXT_MISMATCH", "操作属于其他账号或环境");
     if (!same(fingerprint(operation.plan), operation.plan.fingerprint))
       fail("INVALID_PLAN", "计划内容或指纹已变化");
+    if (operation.state === "prepared" && this.store.hasExecutionLock(id)) {
+      const release = this.store.lock(id, "reconcile");
+      try {
+        if (this.store.executionActive(id))
+          fail("OPERATION_BUSY", "执行进程仍在处理该操作，请稍后回查");
+        const latest = this.store.read(id);
+        if (latest.state !== "prepared" || !this.store.hasExecutionLock(id)) return latest;
+        if (latest.plan.fingerprint !== operation.plan.fingerprint ||
+          !same(fingerprint(latest.plan), latest.plan.fingerprint) ||
+          latest.confirmation || latest.submission || this.store.readResponseEvidence(id))
+          fail("INVALID_PLAN", "准备阶段的记录包含提交证据或内容已变化，需人工核对");
+        // The executor fsyncs dispatching before any send. Only a dead lock
+        // and an untouched prepared record can take this terminal path.
+        latest.state = "not_applied";
+        latest.errorCode = "INTERRUPTED_BEFORE_DISPATCH";
+        latest.errorMessage = "执行进程在提交前退出，旧计划已终止。请用新的事件号重新准备并确认。";
+        latest.updatedAt = new Date(this.now()).toISOString();
+        await this.store.persist(latest);
+        return latest;
+      } finally { release(); }
+    }
     if (!["dispatching", "outcome_unknown", "applied_pending_verification"].includes(operation.state))
       return operation;
-    const contract = this.registry.get(operation.plan.action);
+    const contract = this.registry.getForPlan(operation.plan);
     if (
       contract.verification !== "verified" ||
       digest(contract) !== operation.plan.contractHash
@@ -439,7 +494,7 @@ export class TicketActions {
         latest.state = "outcome_unknown";
         try {
           const fileAcknowledgement = ["attachment_upload", "attachment_link"].includes(fieldJobServerAction(contract) ?? "");
-          const recovery = (contract.recovery || fileAcknowledgement) && this.backend.recover
+          const recovery = (contract.recovery || fileAcknowledgement || contract.action === "create") && this.backend.recover
             ? await this.backend.recover(contract, latest.plan)
             : { status: "unavailable" as const };
           latest.recoveryHistory = [...(latest.recoveryHistory ?? []), {
@@ -462,7 +517,7 @@ export class TicketActions {
           }];
         }
         latest.updatedAt = new Date(this.now()).toISOString();
-        this.store.save(latest);
+        await this.store.persist(latest);
       }
       return latest.state === "applied_pending_verification"
         ? await this.verifyOperation(latest, contract)
@@ -510,9 +565,10 @@ export class TicketActions {
         operation.state = "outcome_unknown";
         operation.errorCode = "MANUAL_REVIEW_INCONCLUSIVE";
       }
-      this.store.save(operation);
+      this.deadline(confirmation);
+      await this.store.persist(operation);
       // Human attribution does not replace the normal side-effect verification.
-      const contract = this.registry.get(operation.plan.action);
+      const contract = this.registry.getForPlan(operation.plan);
       return operation.submission && contract.verification === "verified" &&
         digest(contract) === operation.plan.contractHash
         ? await this.verifyOperation(operation, contract) : operation;
@@ -538,14 +594,22 @@ export class TicketActions {
       operation.errorCode = "VERIFICATION_PENDING";
     }
     operation.updatedAt = new Date(this.now()).toISOString();
-    this.store.save(operation);
+    await this.store.persist(operation);
     return operation;
+  }
+  private deadline(confirmation: Confirmation, plan?: TicketPlan): number {
+    const approvalEnd = confirmation.source === "host" || confirmation.expiresAt !== undefined
+      ? Date.parse(confirmation.expiresAt ?? "") : Infinity;
+    const deadline = Math.min(approvalEnd, plan ? Date.parse(plan.expiresAt) : Infinity);
+    if (Number.isNaN(deadline) || deadline <= this.now())
+      fail("PLAN_EXPIRED", "计划或宿主授权已过期，请重新准备或确认");
+    return deadline;
   }
   private async assertPlan(
     plan: TicketPlan,
     confirmation: Confirmation,
     fresh = true,
-  ): Promise<void> {
+  ) {
     if (
       !confirmation ||
       !["cli", "host"].includes(confirmation.source) ||
@@ -558,19 +622,17 @@ export class TicketActions {
       !same(plan.fingerprint, confirmation.fingerprint)
     )
       fail("CONFIRMATION_MISMATCH", "确认指纹与计划不符");
-    if ((await this.backend.context()).key !== plan.contextKey)
+    const context = await this.backend.context();
+    if (context.key !== plan.contextKey)
       fail("CONTEXT_MISMATCH", "计划属于其他账号或环境");
-    if (!fresh) return;
-    const contract = this.registry.get(plan.action);
+    if (!fresh) return context;
+    const contract = this.registry.getForPlan(plan);
     if (
       contract.verification !== "verified" ||
       digest(contract) !== plan.contractHash
     )
       fail("PLAN_STALE", "动作契约已变化");
-    if (
-      !Number.isFinite(Date.parse(plan.expiresAt)) ||
-      Date.parse(plan.expiresAt) <= this.now()
-    )
-      fail("PLAN_EXPIRED", "计划已过期，请重新 prepare");
+    this.deadline(confirmation, plan);
+    return context;
   }
 }

@@ -1,12 +1,13 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { buildListQuery, escapeSql } from "../utils/index.js";
 import { TicketActions, type Confirmation } from "../tickets/actions.js";
 import { CrmTicketBackend } from "../tickets/backend.js";
+import { batchGetTickets } from "../tickets/batch.js";
 import { ContractRegistry } from "../tickets/contracts.js";
 import { OperationStore } from "../tickets/operation-store.js";
-import { withFreshReads } from "../tickets/read-scope.js";
+import { mapTicketReads, supportsRead, withFreshReads, withInspectionRecord } from "../tickets/read-scope.js";
 import { discoverFieldJobWorkflow } from "../tickets/fieldjob-workflow.js";
 import { downloadFieldJobAttachmentFromUpload } from "../tickets/fieldjob-attachment-download.js";
 import { fieldJobBranchProtocolEvidence } from "../tickets/fieldjob-branches.js";
@@ -20,10 +21,12 @@ import {
 } from "../tickets/fieldjob-service-report.js";
 import {
   TicketReferences,
+  assertReferenceKind,
   eventTime,
   prepareWithReferencesSchema,
   referenceSummary,
   type ReferenceInput,
+  type ReferenceBinding,
 } from "../tickets/references.js";
 import {
   ACTIONS,
@@ -38,10 +41,36 @@ import {
   searchSchema,
   type RecordData,
   type SearchInput,
+  type BatchGetInput,
   type TicketBackend,
   type TicketOperation,
   type OperationReview,
+  type Inspection,
+  type ActionContract,
+  type TicketMetadata,
+  type OperationState,
 } from "../tickets/types.js";
+
+function ticketId(raw: unknown) {
+  const id = typeof raw === "number" && Number.isSafeInteger(raw) ? String(raw) : raw;
+  if (typeof id !== "string" || !idSchema.safeParse(id).success)
+    fail("INVALID_RESPONSE", "工单 ID 缺失、格式错误或数值不安全");
+  return id;
+}
+
+function project(record: RecordData, fields: string[]) {
+  return Object.fromEntries(fields.map((key) => [key, Object.hasOwn(record, key) ? record[key] ?? null : null]));
+}
+
+function requiredInputs(contract: ActionContract, inspection?: Inspection, metadata?: TicketMetadata | null) {
+  const required = new Set([...contract.required, ...(inspection?.required ?? [])]);
+  for (const fields of [contract.fields, inspection?.fields ?? {}])
+    for (const [key, rule] of Object.entries(fields)) if (rule.required) required.add(key);
+  if (contract.action === "create")
+    for (const field of metadata?.fields ?? []) if (field.required) required.add(field.apiKey);
+  const defaults = { ...contract.defaults, ...inspection?.defaults };
+  return [...required].filter((key) => !Object.hasOwn(defaults, key) || defaults[key] == null || defaults[key] === "");
+}
 
 export class TicketService {
   readonly actions: TicketActions;
@@ -56,6 +85,8 @@ export class TicketService {
   }
   async search(raw: SearchInput = {}) {
     const args = parseInput(searchSchema, raw);
+    if ([args.keyword, args.number, ...(args.status ?? []), ...(args.priority ?? [])].some((v) => v && /[\\\u0000-\u001f\u007f]/.test(v)))
+      fail("VALIDATION_FAILED", "工单筛选值不能包含反斜杠或控制字符");
     const metadata = await this.backend.metadata();
     const available = new Set(
       metadata.fields.filter((f) => f.enabled !== false).map((f) => f.apiKey),
@@ -116,23 +147,38 @@ export class TicketService {
       if (args.since) where.push(`${field} >= ${Date.parse(args.since)}`);
       if (args.until) where.push(`${field} < ${Date.parse(args.until)}`);
     }
+    const offset = (args.page - 1) * args.size;
     const page = await this.backend.query(
-      buildListQuery("fieldJob", selected, {
+      buildListQuery("fieldJob", [...new Set(["id", ...selected])], {
         where: where.join(" and ") || undefined,
         order: `id ${args.order}`,
-        offset: (args.page - 1) * args.size,
+        offset,
         size: args.size,
       }),
     );
     if (!Number.isSafeInteger(page.totalSize) || page.totalSize < page.records.length ||
-      page.records.length > args.size || page.count !== page.records.length)
+      page.records.length > args.size || page.count !== page.records.length ||
+      (args.id && page.totalSize > 1) || (page.count && offset + page.count > page.totalSize))
       fail("INVALID_RESPONSE", "工单分页返回数量超过限制或计数不一致");
+    let previous: string | undefined;
+    for (const row of page.records) {
+      const id = ticketId(row.id);
+      if (args.id && id !== args.id) fail("INVALID_RESPONSE", "工单查询目标 ID 不匹配");
+      if (previous) {
+        // Compare canonical positive decimal strings without losing 64-bit IDs.
+        const ascending = id.length === previous.length ? id > previous : id.length > previous.length;
+        if (id === previous || ascending !== (args.order === "asc"))
+          fail("INVALID_RESPONSE", "工单分页 ID 重复或顺序不符合请求");
+      }
+      previous = id;
+    }
+    const pageComplete = page.count === Math.max(0, Math.min(args.size, page.totalSize - offset));
     return {
-      records: page.records.map((row) =>
-        Object.fromEntries(selected.map((f) => [f, row[f] ?? null])),
-      ),
+      records: page.records.map((row) => project(row, selected)),
       totalSize: page.totalSize,
       count: page.records.length,
+      pageComplete,
+      ...(pageComplete ? {} : { incompleteReason: "SHORT_PAGE" }),
       page: args.page,
       size: args.size,
       nextPage: args.page * args.size < page.totalSize ? args.page + 1 : null,
@@ -140,13 +186,20 @@ export class TicketService {
       scope: "当前账号可见范围",
     };
   }
+  async batchGet(input: BatchGetInput) {
+    return withFreshReads(this.backend, () => batchGetTickets(this.references, input));
+  }
   async get(id: string, fields?: string[], includeContext = false) {
     return withFreshReads(this.backend, () => this.getInScope(id, fields, includeContext));
   }
   private async getInScope(id: string, fields?: string[], includeContext = false) {
     parseInput(idSchema, id);
     if (fields) parseInput(searchSchema, { fields });
-    if (!includeContext) return this.backend.get(id, fields);
+    if (!includeContext) {
+      const row = await this.backend.get(id, fields);
+      if (ticketId(row.id) !== id) fail("INVALID_RESPONSE", "工单详情与请求目标不符");
+      return fields ? project(row, fields) : row;
+    }
     const meta = await this.backend.metadata();
     const available = new Set(
       meta.fields.filter((f) => f.enabled !== false).map((f) => f.apiKey),
@@ -161,9 +214,8 @@ export class TicketService {
       id,
       fields ? [...new Set([...fields, ...relatedFields])] : undefined,
     );
-    const record = fields
-      ? Object.fromEntries(fields.map((f) => [f, raw[f] ?? null]))
-      : raw;
+    if (ticketId(raw.id) !== id) fail("INVALID_RESPONSE", "工单详情与请求目标不符");
+    const record = fields ? project(raw, fields) : raw;
     const context: RecordData = {};
     const ref = (value: unknown) => {
       const v = object(value).id ?? value;
@@ -175,7 +227,7 @@ export class TicketService {
     };
     const account = ref(raw.fieldJobAccountId),
       asset = ref(raw.fieldJobAssetId);
-    if (account && this.backend instanceof CrmTicketBackend &&
+    if (account && supportsRead(this.backend, "resource") &&
       !this.registry.config.references.some((r) => r.kind === "customer" && r.verification === "verified")) {
       try {
         const response = await this.backend.resource(
@@ -184,9 +236,12 @@ export class TicketService {
           1,
           1,
         );
+        if (response.count !== response.records.length || response.totalSize !== response.count || response.count > 1 ||
+          response.records.some((row) => ticketId(row.id) !== account))
+          fail("INVALID_RESPONSE", "关联客户回读结果未唯一匹配目标");
         context.account = {
           coverage: response.records.length ? "verified" : "unavailable",
-          records: response.records,
+          records: response.records.map((row) => project(row, ["id", "accountName"])),
         };
       } catch {
         context.account = { coverage: "unavailable" };
@@ -230,7 +285,7 @@ export class TicketService {
   }
   async workflow(id: string, includeSubmitChooser = false) {
     parseInput(idSchema, id);
-    if (!(this.backend instanceof CrmTicketBackend))
+    if (!supportsRead(this.backend, "readRequest"))
       fail("UNSUPPORTED", "当前适配器未提供工单流程发现");
     const backend = this.backend;
     return withFreshReads(backend, () => discoverFieldJobWorkflow(backend, id, { includeSubmitChooser }));
@@ -238,7 +293,7 @@ export class TicketService {
   async serviceReportPreflight(id: string, choice: ServiceReportTemplateChoice = {}) {
     parseInput(idSchema, id);
     const mapping = this.registry.config.fieldJobHistory;
-    if (!mapping || !(this.backend instanceof CrmTicketBackend))
+    if (!mapping || !supportsRead(this.backend, "readRequest"))
       fail("UNVERIFIED", "独立服务报告预检需要已核验的父对象映射及适配器");
     const backend = this.backend;
     return withFreshReads(backend, async () => {
@@ -259,30 +314,19 @@ export class TicketService {
     });
   }
   private async capabilitiesInScope(options: { id?: string; refresh?: boolean } = {}) {
-    if (options.id) parseInput(idSchema, options.id);
+    if (options.id !== undefined) parseInput(idSchema, options.id);
     const metadata = options.refresh ? await this.backend.metadata() : null;
-    if (options.id) await this.backend.get(options.id);
-    const actions = [];
-    for (const action of ACTIONS) {
-      const contract = this.registry.get(action);
-      let permission = "unknown",
-        allowed = "unknown",
-        identityVerified = false;
-      let reason: string | undefined;
-      if (
-        options.id &&
-        contract.verification === "verified" &&
-        action !== "create"
-      ) {
+    const writesEnabled = process.env.XSY_TICKET_WRITES === "1";
+    const inspect = (record?: RecordData) => mapTicketReads(ACTIONS, async (action) => {
+      const variants = this.registry.config.actions.filter((c) => c.action === action);
+      const needsType = variants.length > 1 && (action === "create" || !record);
+      const contract = this.registry.get(action, action === "create" ? undefined : record?.entityType);
+      const verified = contract.verification === "verified";
+      let inspection: Inspection | undefined;
+      let reason = !verified && variants.length && !needsType && contract.version === "unverified" ? "UNVERIFIED" : undefined;
+      if (options.id && verified && action !== "create") {
         try {
-          const inspection = await this.backend.inspect(
-            contract,
-            options.id,
-            {},
-          );
-          permission = inspection.permission;
-          allowed = inspection.allowed;
-          identityVerified = inspection.identityVerified;
+          inspection = await this.backend.inspect(contract, options.id, {});
         } catch (error) {
           reason =
             typeof object(error).code === "string"
@@ -290,23 +334,51 @@ export class TicketService {
               : "CAPABILITY_UNAVAILABLE";
         }
       }
-      actions.push({
+      const permission = inspection?.permission ??
+        (action === "create" && metadata?.flags.createable === false ? "denied" : "unknown");
+      const allowed = inspection?.allowed ?? "unknown";
+      const identityVerified = inspection?.identityVerified ?? false;
+      const requiredInput = needsType && action === "create" ? ["entityType"] : requiredInputs(contract, inspection, metadata);
+      const requiresServerAuthorization = contract.authorization === "server";
+      const missingTarget = !record && action !== "create";
+      const denied = permission === "denied" || allowed === "denied";
+      const permissionVerified = permission === "allowed" && allowed === "allowed" && identityVerified;
+      const canPrepare = verified && !denied && !missingTarget && !reason &&
+        (action === "create" || permissionVerified || (identityVerified && requiresServerAuthorization));
+      const executable = canPrepare && permissionVerified && writesEnabled && requiredInput.length === 0;
+      const readiness = () => {
+        if (needsType) return missingTarget ? "target_required" : "input_required";
+        if (!verified) return contract.verification;
+        if (missingTarget) return "target_required";
+        if (denied) return "denied";
+        if (reason === "VALIDATION_FAILED" && requiredInput.length) return "input_required";
+        if (!canPrepare) return "unverified";
+        if (requiredInput.length) return "input_required";
+        if (!writesEnabled) return "writes_disabled";
+        if (executable) return "confirmation_required";
+        return requiresServerAuthorization ? "server_authorization_required" : "probe_required";
+      };
+      return {
         action,
         contract: contract.verification,
         authorization: contract.authorization ?? "probe",
         permission,
         recordAction: allowed,
-        executable:
-          contract.verification === "verified" &&
-          permission === "allowed" &&
-          allowed === "allowed" &&
-          identityVerified &&
-          process.env.XSY_TICKET_WRITES === "1",
+        canPrepare,
+        executable,
+        readiness: readiness(),
+        requiredInput,
+        requiresServerAuthorization,
+        ...(variants.length > 1 ? { variants: variants.map(({ version, entityTypes, verification }) => ({ version, entityTypes, verification })) } : {}),
         requiresConfirmation: true,
         reason,
         version: contract.version,
-      });
-    }
+      };
+    });
+    const actions = options.id
+      ? await withInspectionRecord(this.backend, options.id,
+        this.registry.config.actions.filter((c) => c.verification === "verified" && c.action !== "create"), inspect)
+      : await inspect();
     return {
       objectApiKey: "fieldJob",
       read: {
@@ -319,29 +391,35 @@ export class TicketService {
       references: referenceSummary(this.registry.config.references),
       actions,
       branchEvidence: fieldJobBranchProtocolEvidence(),
-      writePolicy:
-        process.env.XSY_TICKET_WRITES === "1" ? "enabled" : "disabled",
+      writePolicy: writesEnabled ? "enabled" : "disabled",
       note: "对象标记和枚举不能证明用户写权限或允许迁移；无目标时动作执行条件保持 unknown。doc查询为空或省略不证明没有附件，关联需要独立回读。",
     };
   }
   async prepare(raw: unknown) {
     const { references, ...args } = parseInput(prepareWithReferencesSchema, raw);
-    if (!references?.length || this.registry.get(args.action).verification !== "verified")
+    if (!references?.length || !this.registry.config.actions.some((c) => c.action === args.action && c.verification === "verified"))
       return this.actions.prepare(args);
     const seen = new Set<string>();
     const input = { ...args.input };
+    const bindings: ReferenceBinding[] = [];
     for (const binding of references) {
+      assertReferenceKind(args.action, binding.field, binding.reference.kind);
       if (seen.has(binding.field))
         fail("VALIDATION_FAILED", `引用字段重复: ${binding.field}`);
+      if (Object.hasOwn(input, binding.field))
+        fail("VALIDATION_FAILED", `引用解析不能覆盖已提供字段: ${binding.field}`);
       seen.add(binding.field);
-      const result = await this.references.resolve(binding.reference);
+    }
+    const resolved = await mapTicketReads(references, ({ reference }) => this.references.resolve(reference));
+    for (const [index, binding] of references.entries()) {
+      const result = resolved[index];
       if (result.status !== "resolved")
         return { status: "blocked" as const, code: result.code!, action: args.action, reason: result.reason!, reference: result };
-      if (input[binding.field] !== undefined && input[binding.field] !== result.id)
-        fail("VALIDATION_FAILED", `引用解析不能覆盖已提供字段: ${binding.field}`);
+      if (!result.id) fail("INVALID_RESPONSE", "引用解析没有返回 ID");
+      bindings.push({ ...binding, id: result.id, contractHash: this.registry.referenceHash(binding.reference.kind) });
       input[binding.field] = result.id;
     }
-    return this.actions.prepare({ ...args, input });
+    return this.actions.prepare({ ...args, input }, bindings);
   }
   resolveReference(raw: ReferenceInput) {
     return this.references.resolve(raw);
@@ -368,7 +446,7 @@ export class TicketService {
     const sources = this.registry.config.timeline;
     if (!sources.some((s) => s.verification === "verified"))
       fail("UNVERIFIED", "工单历史/动态的读取契约尚未核验");
-    if (!(this.backend instanceof CrmTicketBackend))
+    if (!supportsRead(this.backend, "resource"))
       fail("UNSUPPORTED", "当前适配器未提供时间线读取");
     await this.backend.get(id, ["id"]);
     const records: Array<{ source: string; record: RecordData; occurredAt?: string }> = [],
@@ -428,7 +506,7 @@ export class TicketService {
   }
   private async fieldJobTimeline(id: string, page: number, size: number) {
     const mapping = this.registry.config.fieldJobHistory;
-    if (!mapping || !(this.backend instanceof CrmTicketBackend))
+    if (!mapping || !supportsRead(this.backend, "readRequest"))
       fail("UNSUPPORTED", "当前适配器未提供原生工单历史读取");
     const backend = this.backend;
     return withFreshReads(backend, async () => {
@@ -471,7 +549,7 @@ export class TicketService {
     });
   }
   async downloadUploadedAttachment(uploadOperationId: string, destination?: string, verifyAssociation = true) {
-    if (!(this.backend instanceof CrmTicketBackend)) fail("UNSUPPORTED", "当前适配器未提供附件下载");
+    if (!supportsRead(this.backend, "downloadRequest")) fail("UNSUPPORTED", "当前适配器未提供附件下载");
     return downloadFieldJobAttachmentFromUpload({ backend: this.backend, store: this.store, uploadOperationId, destination, verifyAssociation });
   }
   async download(id: string, attachmentId: string, destination?: string) {
@@ -485,7 +563,7 @@ export class TicketService {
       !contract.probe
     )
       fail("UNVERIFIED", "附件下载协议尚未核验");
-    if (!(this.backend instanceof CrmTicketBackend))
+    if (!supportsRead(this.backend, "readRequest", "downloadRequest"))
       fail("UNSUPPORTED", "当前适配器未提供附件下载");
     const context = await this.backend.context();
     if (
@@ -511,12 +589,16 @@ export class TicketService {
       bindings,
       contract.maxBytes,
     );
+    if ((await this.backend.context()).key !== context.key)
+      fail("CONTEXT_MISMATCH", "附件下载期间身份已变化，未保存文件");
     const output = path.resolve(
       destination ??
         path.join(this.store.directory, "attachments", `${randomUUID()}.bin`),
     );
-    mkdirSync(path.dirname(output), { recursive: true, mode: 0o700 });
-    writeFileSync(output, bytes, { flag: "wx", mode: 0o600 });
+    await mkdir(path.dirname(output), { recursive: true, mode: 0o700 });
+    const stat = await lstat(path.dirname(output));
+    if (!stat.isDirectory() || stat.isSymbolicLink()) fail("INVALID_CONFIG", "附件输出目录必须为真实目录");
+    await writeFile(output, bytes, { flag: "wx", mode: 0o600 });
     return { path: output, bytes: bytes.length };
   }
 }
@@ -531,6 +613,16 @@ export function createTicketService(
     store,
   );
 }
+const outcomes = {
+  prepared: { businessOutcome: "not_submitted", nextAction: "confirm_before_execution" },
+  dispatching: { businessOutcome: "unknown", nextAction: "reconcile_without_resubmitting" },
+  outcome_unknown: { businessOutcome: "unknown", nextAction: "reconcile_without_resubmitting" },
+  applied_pending_verification: { businessOutcome: "pending_verification", nextAction: "reconcile_without_resubmitting" },
+  verified: { businessOutcome: "verified", nextAction: "none" },
+  rejected: { businessOutcome: "rejected", nextAction: "review_rejection" },
+  not_applied: { businessOutcome: "not_applied", nextAction: "prepare_new_plan_if_needed" },
+} satisfies Record<OperationState, { businessOutcome: string; nextAction: string }>;
+
 export function operationSummary(operation: TicketOperation) {
   return {
     operationId: operation.plan.operationId,
@@ -539,6 +631,7 @@ export function operationSummary(operation: TicketOperation) {
     targetId: operation.plan.targetId,
     resultId: operation.submission?.id,
     state: operation.state,
+    ...outcomes[operation.state],
     fingerprint: operation.plan.fingerprint,
     createdAt: operation.plan.createdAt,
     updatedAt: operation.updatedAt,

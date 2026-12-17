@@ -61,7 +61,7 @@ xsy opportunity stages                                  商机阶段定义列表
 ```
 xsy account follows <客户ID>                             客户下的跟进记录（推荐）
 xsy opportunity follows <商机ID>                         商机下的跟进记录（推荐）
-xsy visit list <对象ID> [--page 1] [--size 20]          跟进列表（通用）
+xsy visit list <对象ID> [--object account|opportunity] [--page 1] [--size 20]  跟进列表，默认客户
 xsy visit get <id>                                       跟进详情
 xsy visit create --data '{...}'                          创建跟进
 ```
@@ -84,6 +84,7 @@ xsy schema <path>       命令路径 schema（预留）
 | `--debug` | false | 调试输出 |
 | `-y, --yes` | false | 跳过删除确认（危险操作） |
 | `--timeout <s>` | 30 | HTTP 超时（秒） |
+| `--dry-run` | 关闭 | 普通写入只生成预览，未实现预览的本地操作直接拒绝 |
 
 ## 环境变量 + .env
 

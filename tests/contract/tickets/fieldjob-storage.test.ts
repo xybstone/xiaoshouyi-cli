@@ -1,5 +1,6 @@
 // Synthetic bytes and injected fetch only: this suite never contacts storage or CRM.
 import { createHash } from "node:crypto";
+import { withBudget } from "../../../src/api/budget.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   FIELDJOB_STORAGE_ORIGIN, downloadFieldJobStorage, fieldJobAnonymousStorageUrl,
@@ -220,6 +221,16 @@ describe("anonymous fieldJob storage download", () => {
 });
 
 describe("anonymous storage deadlines", () => {
+  it("stops a stalled anonymous storage read when the outer tool is cancelled", async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => new Promise<Response>(() => {
+      expect(init?.signal?.aborted).toBe(false);
+    }));
+    const pending = withBudget("tickets_download", controller.signal, false, () => downloadFieldJobStorage(attachment, file, { fetchImpl }));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  });
   it("bounds the whole fetch with the default 30000 ms timeout even if fetch ignores abort", async () => {
     vi.useFakeTimers();
     let signal: AbortSignal | undefined;
